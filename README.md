@@ -53,7 +53,9 @@ and the arguments and results are typed and language-neutral.
   cgroup namespace and never attempts one, for a kernel that has none to give;
   the guest then reads the worker's cgroup path in `/proc/self/cgroup`;
 - **surgical filesystem** — read-only base system dirs + one writable
-  `/workspace`; no `/etc`, `/home`, `/root`, or host application code. bwrap's
+  `/workspace`; no `/etc`, `/home`, `/root`, or host application code. A launch
+  refuses a workspace or hatch socket that is on a cgroupfs or has one mounted
+  beneath it, so the guest never holds a writable cgroupfs. bwrap's
   fresh `--proc` re-exposes the procfs sysctl surface writable and discards the
   runtime's mask, so `/proc/sys` (and `/proc/sysrq-trigger`, `/proc/irq`,
   `/proc/kcore`, …) are re-masked read-only — without it a guest whose mapped

@@ -59,6 +59,8 @@ _INFO_SLOT = _process.FIRST_INHERITED
 _SECCOMP_SLOT = _INFO_SLOT + 1
 # The largest uid or gid: one more is (uid_t)-1, which the set*id calls read as "unchanged".
 _MAX_ID = 0xFFFFFFFE
+_MOUNTINFO = '/proc/self/mountinfo'
+_CGROUP_FSTYPES = frozenset({'cgroup', 'cgroup2'})
 # Where postern._stream_connect is bound for a hatch that sets guest_connector.
 GUEST_CONNECT = f'{_GUEST_DIR}/connect.py'
 _CONNECT_SRC = str(pathlib.Path(__file__).with_name('_stream_connect.py'))
@@ -176,8 +178,9 @@ class IsolationError(RuntimeError):
     Raised by :meth:`Sandbox.verify`, so a worker can refuse to serve rather than
     run untrusted code with weaker isolation than intended; by a launch with no
     guest init or launcher, whose launcher fails before bwrap runs, or on a glibc
-    whose ``posix_spawn`` forks; and by a launch that could not hold the guest's
-    init by pidfd, without which a stop could not be sure of reaching it.
+    whose ``posix_spawn`` forks; by a launch that could not hold the guest's
+    init by pidfd, without which a stop could not be sure of reaching it; and by a
+    launch whose workspace or hatch socket would bind a cgroupfs in writable.
     """
 
 
@@ -191,7 +194,8 @@ class SandboxProfile:
             through :meth:`Sandbox.accessor` rather than ``os``/``tarfile``
             directly, so a guest-planted symlink or special file is never followed
             out of the tree. ``None`` makes the Sandbox create a private temp dir,
-            removed on ``close()``.
+            removed on ``close()``. A launch raises :class:`IsolationError` for one
+            that is on a cgroupfs or has one mounted beneath it.
         rootfs: A curated base directory whose ``/usr``, ``/lib`` … are bound as
             the guest's system dirs. ``None`` binds the *host's* system dirs,
             exposing the host userland read-only.
@@ -216,7 +220,9 @@ class SandboxProfile:
             requires it: a kernel that cannot provide one is a launch failure.
             ``False`` leaves the guest in the worker's and never attempts one, for
             a kernel that has none to give. The guest then reads the worker's
-            cgroup path in ``/proc/self/cgroup``.
+            cgroup path in ``/proc/self/cgroup``, and gains no reach over cgroups:
+            it has no cgroupfs to write, since a launch refuses to bind one in
+            writable whatever this is set to.
         rlimit_nproc: Per-run process-count cap (fork-bomb backstop), applied by
             the guest init.
         rlimit_as: Per-process address-space cap in bytes, applied by the guest
@@ -900,6 +906,41 @@ def _require_spawn_without_fork() -> None:
         raise IsolationError(f'{version} forks inside posix_spawn; postern needs glibc 2.24 or later')
 
 
+def _mount_table(mountinfo: str) -> list[tuple[str, str]]:
+    """Each mount in the text of a ``/proc/<pid>/mountinfo``, as ``(mount point, filesystem type)``.
+
+    Raises:
+        ValueError: On a line that is not a mountinfo entry.
+    """
+    mounts: list[tuple[str, str]] = []
+    for line in mountinfo.splitlines():
+        fields = line.split(' ')
+        try:
+            # The type follows the lone '-' that ends the variable-length optional fields.
+            point, fstype = fields[4], fields[fields.index('-', 6) + 1]
+        except (ValueError, IndexError) as exc:
+            raise ValueError(f'malformed mountinfo line {line!r}') from exc
+        # The kernel writes space, tab, newline and backslash as \ooo.
+        mounts.append((re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), point), fstype))
+    return mounts
+
+
+def _cgroupfs_bound_with(source: str, mounts: collections.abc.Iterable[tuple[str, str]]) -> str | None:
+    """The mount point of a cgroupfs that a recursive bind of ``source`` could carry, or None.
+
+    Matched on mount points alone: one that is ``source``, is above it, or is
+    beneath it. A mount hidden under a later one still matches, which refuses a
+    bind that would have been harmless and never passes one that is not.
+    """
+    path = pathlib.PurePosixPath(os.path.realpath(source))
+    for point, fstype in mounts:
+        if fstype in _CGROUP_FSTYPES and (
+            path.is_relative_to(point) or pathlib.PurePosixPath(point).is_relative_to(path)
+        ):
+            return point
+    return None
+
+
 def _check_host_ids(profile: SandboxProfile) -> None:
     """Raise unless ``profile``'s uid drop names a non-root uid and a valid gid, whatever the worker's euid.
 
@@ -1157,6 +1198,7 @@ class Sandbox:
     ) -> _process.Process:
         if not available():
             raise RuntimeError('bubblewrap (bwrap) not found on PATH; postern requires Linux + bubblewrap')
+        self._refuse_writable_cgroupfs()
         # A non-root guest cannot write a host-owned workspace dir. 1777 rather than
         # 0777 (matching the tmpfs branch): without the sticky bit the guest could
         # unlink a host-written file and recreate it as an escaping symlink. It can
@@ -1190,6 +1232,28 @@ class Sandbox:
             if seccomp is not None:
                 seccomp.close()
             raise
+
+    def _refuse_writable_cgroupfs(self) -> None:
+        """Raise if the workspace or a hatch socket, the writable binds, would bind a cgroupfs in.
+
+        A cgroup namespace confines only where a process may be migrated. Every
+        other cgroupfs write is gated by file ownership alone, which a guest whose
+        kernel uid is root has over a root-owned hierarchy.
+
+        Raises:
+            IsolationError: For such a bind, or if the mount table cannot be read.
+        """
+        try:
+            mounts = _mount_table(pathlib.Path(_MOUNTINFO).read_text(encoding='utf-8', errors='surrogateescape'))
+        except (OSError, ValueError) as exc:
+            raise IsolationError(f'cannot read {_MOUNTINFO} to check the writable binds: {exc}') from exc
+        for source in (self._workspace, *(hatch.socket_path for hatch in self._hatches)):
+            point = _cgroupfs_bound_with(os.fspath(source), mounts)
+            if point is not None:
+                raise IsolationError(
+                    f'{os.fspath(source)!r} would bind the cgroupfs at {point!r} into the guest writable; '
+                    'a writable bind must not be on a cgroupfs or have one mounted beneath it'
+                )
 
     def _init_path(self) -> str:
         """The host path of the guest init: the profile's, else the wheel's.
