@@ -21,6 +21,14 @@ def test_user_and_cgroup_namespaces_are_strict():
     assert '--unshare-cgroup' in argv
 
 
+def test_cgroup_namespace_false_names_every_other_namespace_strictly():
+    # --unshare-all carries --unshare-cgroup-try, so it cannot appear: the guest
+    # would get a cgroup namespace wherever the kernel offers one.
+    argv = build_base_argv(SandboxProfile(cgroup_namespace=False), seccomp_fd=None)
+    unshared = sorted(flag for flag in argv if flag.startswith('--unshare'))
+    assert unshared == ['--unshare-ipc', '--unshare-net', '--unshare-pid', '--unshare-user', '--unshare-uts']
+
+
 def test_ephemeral_workspace_is_tmpfs():
     argv = build_base_argv(SandboxProfile(workspace=None), seccomp_fd=None)
     assert '--tmpfs' in argv

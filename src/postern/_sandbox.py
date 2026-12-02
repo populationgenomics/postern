@@ -212,6 +212,11 @@ class SandboxProfile:
             bind in selectively.
         env: Environment for the guest (``--clearenv`` wipes everything first).
         seccomp: Load the syscall denylist.
+        cgroup_namespace: Unshare the cgroup namespace. ``True`` (default)
+            requires it: a kernel that cannot provide one is a launch failure.
+            ``False`` leaves the guest in the worker's and never attempts one, for
+            a kernel that has none to give. The guest then reads the worker's
+            cgroup path in ``/proc/self/cgroup``.
         rlimit_nproc: Per-run process-count cap (fork-bomb backstop), applied by
             the guest init.
         rlimit_as: Per-process address-space cap in bytes, applied by the guest
@@ -265,6 +270,7 @@ class SandboxProfile:
     stubs: str | os.PathLike[str] | collections.abc.Sequence[str | os.PathLike[str]] | None = None
     env: dict[str, str] = dataclasses.field(default_factory=lambda: {'PATH': '/usr/local/bin:/usr/bin:/bin'})
     seccomp: bool = True
+    cgroup_namespace: bool = True
     rlimit_nproc: int = 1024
     rlimit_as: int | None = None
     guest_uid: int | None = 65534
@@ -337,11 +343,16 @@ def bwrap_credentials(profile: SandboxProfile, euid: int) -> list[str]:
 def build_base_argv(profile: SandboxProfile, seccomp_fd: int | None) -> list[str]:
     """The bwrap flags for ``profile`` (excluding the trailing ``-- argv``)."""
     root = str(profile.rootfs) if profile.rootfs is not None else ''
-    # --unshare-all makes the user and cgroup namespaces best-effort
-    # (--unshare-user-try/--unshare-cgroup-try): without a user namespace bwrap
-    # continues silently and the guest runs as real root. Listing them strict makes
-    # that a launch failure. --unshare-all still supplies the strict ipc/pid/net/uts.
-    argv = ['bwrap', '--unshare-all', '--unshare-user', '--unshare-cgroup']
+    if profile.cgroup_namespace:
+        # --unshare-all makes the user and cgroup namespaces best-effort
+        # (--unshare-user-try/--unshare-cgroup-try): without a user namespace bwrap
+        # continues silently and the guest runs as real root. Listing them strict makes
+        # that a launch failure. --unshare-all still supplies the strict ipc/pid/net/uts.
+        argv = ['bwrap', '--unshare-all', '--unshare-user', '--unshare-cgroup']
+    else:
+        # Each namespace by name: --unshare-all's --unshare-cgroup-try would unshare
+        # the cgroup namespace wherever the kernel offers one.
+        argv = ['bwrap', '--unshare-user', '--unshare-ipc', '--unshare-pid', '--unshare-net', '--unshare-uts']
     argv += ['--new-session', '--cap-drop', 'ALL', '--die-with-parent', '--clearenv']
     # Without --as-pid-1 bwrap stays resident as PID 1 of the guest's namespace,
     # at the guest's own uid, so its /proc/1 (cmdline, maps, mem) is readable from

@@ -48,7 +48,10 @@ and the arguments and results are typed and language-neutral.
   but has no route). The user and cgroup namespaces are unshared **strictly**
   (`--unshare-user`/`--unshare-cgroup`, not `--unshare-all`'s best-effort `-try`
   variants), so a host that can't provide a user namespace is a hard launch
-  failure rather than a silent fall-through to a real-root guest;
+  failure rather than a silent fall-through to a real-root guest.
+  `SandboxProfile(cgroup_namespace=False)` leaves the guest in the worker's
+  cgroup namespace and never attempts one, for a kernel that has none to give;
+  the guest then reads the worker's cgroup path in `/proc/self/cgroup`;
 - **surgical filesystem** — read-only base system dirs + one writable
   `/workspace`; no `/etc`, `/home`, `/root`, or host application code. bwrap's
   fresh `--proc` re-exposes the procfs sysctl surface writable and discards the
