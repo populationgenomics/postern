@@ -125,7 +125,7 @@ import traceback
 from collections.abc import Callable, Generator, Sequence
 from concurrent import futures
 
-from postern import _log, _sandbox
+from postern import _lifecycle, _log, _sandbox
 
 # Bound as names, not reached through _sandbox: __all__ below re-exports these two.
 from postern._sandbox import guest_env_var, guest_socket_path
@@ -598,6 +598,9 @@ class StreamHatch:
     ``/run/postern/<name>.sock``, exported as ``$POSTERN_HATCH_<NAME>``, so a sandbox
     can carry several — one per resource. Reused across many runs: serves once on
     first :meth:`accepting`, until :meth:`close`.
+
+    :meth:`start`, :meth:`accepting` and :meth:`close` are safe from any thread, and
+    follow the lifecycle in `postern._lifecycle`.
     """
 
     # Ask `Sandbox` to bind the in-guest stdio↔UDS connector at $POSTERN_CONNECT:
@@ -661,16 +664,18 @@ class StreamHatch:
             self._path = os.fspath(socket_path)
         self._pool = futures.ThreadPoolExecutor(max_workers=max_conns, thread_name_prefix='postern-stream')
         self._slots = threading.Semaphore(max_conns)
+        # Guards the stage, the listener and the live connections. The accept loop
+        # and a connection's error path read the stage without it: a stage is never
+        # returned to, so the worst they see is one that is about to change.
+        self._lock = threading.Lock()
+        self._stage = _lifecycle.Stage.IDLE
+        # The listener, while serving.
         self._srv: socket.socket | None = None
-        self._started = False
-        self._closing = False
-        self._closed = False
-        self._accepting = False
-        self._bound = False
         # Live connections and the verdict behind each, so close() can tear them
         # down rather than merely stop accepting new ones.
-        self._lock = threading.Lock()
         self._live: dict[socket.socket, Process | None] = {}
+        # Set once the close() that closed the hatch has torn it down.
+        self._released = threading.Event()
 
     @property
     def socket_path(self) -> str:
@@ -686,32 +691,50 @@ class StreamHatch:
         """The environment variable naming this hatch's socket inside the sandbox."""
         return _sandbox.guest_env_var(self._name)
 
-    # -- serving lifecycle (mirrors GrpcHatch) ------------------------------- #
+    # -- serving lifecycle (postern._lifecycle, as GrpcHatch) ----------------- #
     def start(self) -> None:
-        """Start serving. Idempotent while open; raises once :meth:`close` has run.
+        """Start serving. Idempotent while open.
 
         ``close()`` is **terminal**, matching `GrpcHatch`: it shuts the thread pool
         down for good, so construct a new hatch rather than restarting this one.
+
+        Raises:
+            RuntimeError: If the hatch is closed.
+            OSError: If the socket cannot be bound or listened on. Nothing stays
+                bound, and a later ``start`` tries again.
         """
-        if self._closed:
-            raise RuntimeError('this StreamHatch is closed; close() is terminal — construct a new one')
-        if self._started:
-            return
+        with self._lock:
+            if self._stage is _lifecycle.Stage.CLOSED:
+                raise _lifecycle.closed(self)
+            if self._stage is _lifecycle.Stage.SERVING:
+                return
+            srv = self._listen()
+            self._srv = srv
+            self._stage = _lifecycle.Stage.SERVING
+            threading.Thread(target=self._accept_loop, args=(srv,), daemon=True, name='postern-stream-accept').start()
+        log.info('stream hatch %s serving at %s', self._name, self._path)
+
+    def _listen(self) -> socket.socket:
+        """Bind the hatch's path and listen on it. A failure leaves nothing bound."""
         self._clear_stale_socket()
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        srv.bind(self._path)
-        self._bound = True
-        srv.listen(self._backlog)
+        try:
+            srv.bind(self._path)
+            try:
+                srv.listen(self._backlog)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.unlink(self._path)
+                raise
+        except BaseException:
+            srv.close()
+            raise
         # The guest runs as an unrelated uid and must be able to connect, and umask
         # would otherwise decide whether it can. Host-side access control is the
         # containing directory (see the socket_path argument), never this mode.
         with contextlib.suppress(OSError):
             os.chmod(self._path, 0o666)  # noqa: S103 — intentional; see the comment above
-        self._srv = srv
-        self._started = True
-        self._accepting = True
-        threading.Thread(target=self._accept_loop, args=(srv,), daemon=True, name='postern-stream-accept').start()
-        log.info('stream hatch %s serving at %s', self._name, self._path)
+        return srv
 
     def _clear_stale_socket(self) -> None:
         """Remove a dead socket left where we are about to bind. Nothing else.
@@ -756,12 +779,12 @@ class StreamHatch:
             # the kernel backlog and costs the host no descriptor, whereas an
             # accepted-and-queued one costs one for as long as the queue is deep.
             self._slots.acquire()
-            if self._closing:
+            if self._stage is _lifecycle.Stage.CLOSED:
                 return
             try:
                 conn, _ = srv.accept()
             except OSError as exc:
-                if self._closing or exc.errno in _FATAL_ACCEPT_ERRNOS:
+                if self._stage is _lifecycle.Stage.CLOSED or exc.errno in _FATAL_ACCEPT_ERRNOS:
                     return  # our own close(), or the socket is genuinely unusable
                 # Transient: EMFILE/ENFILE when the *embedding* worker momentarily
                 # runs out of descriptors, ECONNABORTED when a dial dies during the
@@ -811,7 +834,7 @@ class StreamHatch:
             else:
                 _await_command(verdict)
         except Exception as exc:  # noqa: BLE001 — hostile input; contain it to this connection
-            if isinstance(exc, ConnectionAbortedError) and self._closing:
+            if isinstance(exc, ConnectionAbortedError) and self._stage is _lifecycle.Stage.CLOSED:
                 # _track's teardown refusal, not a handler failure: close() ran while
                 # this connection was in flight. The guest picks how many fire.
                 log.debug('hatch %s closed with a connection in flight', self._name)
@@ -830,11 +853,14 @@ class StreamHatch:
     # -- live-connection bookkeeping, so close() can mean something ---------- #
     def _track(self, conn: socket.socket, verdict: Process | None) -> None:
         with self._lock:
-            if self._closing:
-                # close() already ran; do not let a verdict slip past its teardown.
-                _dispose(verdict, self._grace)
-                raise ConnectionAbortedError('hatch closed')
-            self._live[conn] = verdict
+            closed = self._stage is _lifecycle.Stage.CLOSED
+            if not closed:
+                self._live[conn] = verdict
+        if closed:
+            # close() already ran; do not let a verdict slip past its teardown.
+            # Unlocked: reaping takes up to the grace.
+            _dispose(verdict, self._grace)
+            raise ConnectionAbortedError('hatch closed')
 
     def _untrack(self, conn: socket.socket) -> None:
         with self._lock:
@@ -845,7 +871,9 @@ class StreamHatch:
 
         **Terminal and idempotent**: a closed hatch cannot be restarted (see
         :meth:`start`), and closing twice is a no-op rather than a second pass that
-        inflates the slot semaphore.
+        inflates the slot semaphore. A ``start`` in flight on another thread is
+        waited for, and what it started is then torn down. A ``close`` in flight on
+        another thread is waited for too.
 
         Every live connection is shut down and the command behind it reaped, because
         nothing else will: ``ThreadPoolExecutor`` workers are non-daemon and
@@ -854,24 +882,28 @@ class StreamHatch:
         command *and* stop the host worker process from exiting at all.
         """
         with self._lock:
-            if self._closed:
-                return
-            self._closed = True
-            self._closing = True
+            first = self._stage is not _lifecycle.Stage.CLOSED
+            self._stage = _lifecycle.Stage.CLOSED
+            srv, self._srv = self._srv, None
             live = list(self._live.items())
             self._live.clear()
-            accepting, self._accepting = self._accepting, False
-            bound, self._bound = self._bound, False
-        if self._srv is not None:
+        if not first:
+            self._released.wait()
+            return
+        try:
+            self._release(srv, live)
+        finally:
+            self._released.set()
+
+    def _release(self, srv: socket.socket | None, live: list[tuple[socket.socket, Process | None]]) -> None:
+        """Tear down the listener and the connections that the first ``close`` took over."""
+        if srv is not None:
             # shutdown() before close(): on Linux, closing a listening socket
             # another thread is blocked in accept() on does not wake that thread.
             with contextlib.suppress(OSError):
-                self._srv.shutdown(socket.SHUT_RDWR)
+                srv.shutdown(socket.SHUT_RDWR)
             with contextlib.suppress(OSError):
-                self._srv.close()
-            self._srv = None
-        self._started = False
-        if accepting:
+                srv.close()
             self._slots.release()  # unblock an accept loop parked on the cap
         for conn, verdict in live:
             # The socket first, so a command reading it sees EOF, then the command
@@ -879,7 +911,7 @@ class StreamHatch:
             _unblock(conn)
             _dispose(verdict, self._grace)
         self._pool.shutdown(wait=False)
-        if bound:
+        if srv is not None:
             # Only what this hatch actually bound. A caller-supplied socket_path
             # that we never bound belongs to whoever did.
             with contextlib.suppress(OSError):

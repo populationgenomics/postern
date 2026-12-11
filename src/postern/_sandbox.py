@@ -96,6 +96,13 @@ _PROC_RO_PATHS = (
 class Hatch(typing.Protocol):
     """What `Sandbox` needs of a hatch: a UDS path and a serving context.
 
+    Every launch enters ``accepting()`` on the thread that launches. Two launches
+    can enter it at once, and one can enter it while another thread closes the
+    hatch, so a hatch has to be safe under both. On a hatch that was closed,
+    ``accepting()`` raises instead of serving, which fails the launch before bwrap
+    is spawned. A close that comes after it takes the socket from under the
+    launch.
+
     Two optional attributes steer the wiring; a hatch declaring neither is the
     unnamed singleton.
 

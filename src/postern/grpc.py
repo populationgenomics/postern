@@ -25,15 +25,21 @@ import contextlib
 import logging
 import os
 import tempfile
+import threading
 import typing
 from collections.abc import Callable, Generator
 from concurrent import futures
 
 import grpc
 
-from postern import _log
+from postern import _lifecycle, _log
 
 log = logging.getLogger(__name__)
+
+# How long close() waits for the server to report that it has stopped. A stop with no
+# grace cancels every call and waits for no handler thread, so the report takes
+# milliseconds.
+_STOP_TIMEOUT = 5.0
 
 
 class _Allowlist(grpc.ServerInterceptor):
@@ -65,7 +71,12 @@ class _Allowlist(grpc.ServerInterceptor):
 
 
 class GrpcHatch:
-    """Serve allowlisted `grpc` servicers over the sandbox's UDS."""
+    """Serve allowlisted `grpc` servicers over the sandbox's UDS.
+
+    :meth:`start`, :meth:`accepting` and :meth:`close` are safe from any thread, and
+    follow the lifecycle in `postern._lifecycle`: the socket is bound by the first
+    ``start``, and ``close`` is terminal.
+    """
 
     def __init__(
         self,
@@ -80,37 +91,73 @@ class GrpcHatch:
         else:
             self._dir = None
             self._path = os.fspath(socket_path)
-        self._server = grpc.server(
+        # Guards the stage and the server.
+        self._lock = threading.Lock()
+        self._stage = _lifecycle.Stage.IDLE
+        # None once closed: a stopped server keeps its completion queue's descriptors
+        # until it is collected.
+        self._server: grpc.Server | None = grpc.server(
             futures.ThreadPoolExecutor(max_workers=max_workers),
             interceptors=[_Allowlist(allowlist)],
         )
-        self._server.add_insecure_port(f'unix:{self._path}')
-        self._started = False
+        # Set once the call that closed the hatch has torn it down.
+        self._released = threading.Event()
 
     @property
     def socket_path(self) -> str:
         return self._path
 
+    def _open_server(self) -> grpc.Server:
+        """The server of a hatch that is not closed. Called with the lock held."""
+        if self._server is None:
+            raise _lifecycle.closed(self)
+        return self._server
+
     def add_servicer(self, register: Callable[[typing.Any, grpc.Server], None], servicer: object) -> None:
-        """Register a servicer via its generated ``add_<Service>Servicer_to_server``."""
-        register(servicer, self._server)
+        """Register a servicer via its generated ``add_<Service>Servicer_to_server``.
+
+        Raises:
+            RuntimeError: If the hatch is closed.
+        """
+        with self._lock:
+            server = self._open_server()
+        register(servicer, server)
 
     def start(self) -> None:
-        """Start serving (idempotent).
+        """Start serving. Idempotent while open.
 
         A gRPC server cannot be restarted, so the hatch serves from here until
-        :meth:`close` — reused across many calls.
+        :meth:`close`, reused across many calls.
+
+        Raises:
+            RuntimeError: If the hatch is closed, or gRPC cannot bind the socket. A
+                hatch whose socket could not be bound stays idle.
         """
-        if not self._started:
-            self._server.start()
-            self._started = True
+        with self._lock:
+            server = self._open_server()
+            if self._stage is _lifecycle.Stage.SERVING:
+                return
+            # Bound here and not at construction: gRPC releases a bound port only by
+            # stopping a server that was started.
+            server.add_insecure_port(f'unix:{self._path}')
+            try:
+                server.start()
+            except BaseException:
+                # The port cannot be bound a second time, so no later start can
+                # serve: the hatch is closed. A server that gRPC did not start
+                # keeps its listener even so.
+                self._stage = _lifecycle.Stage.CLOSED
+                self._server = None
+                self._release(server, bound=True)
+                raise
+            self._stage = _lifecycle.Stage.SERVING
             # The non-root guest must be able to connect, and umask would otherwise
             # decide whether it can. Host-side isolation rests on the 0700 mkdtemp
             # dir when the hatch owns its path, or on the caller's own directory
             # when ``socket_path`` was supplied — never on the socket mode.
             with contextlib.suppress(OSError):
                 os.chmod(self._path, 0o666)  # noqa: S103 — see above
-            log.info('grpc hatch serving at %s', self._path)
+        log.info('grpc hatch serving at %s', self._path)
 
     @contextlib.contextmanager
     def accepting(self) -> Generator[GrpcHatch, None, None]:
@@ -123,12 +170,35 @@ class GrpcHatch:
         yield self
 
     def close(self) -> None:
-        if self._started:
-            self._server.stop(0)
-            self._started = False
-            log.info('grpc hatch at %s stopped', self._path)
-        with contextlib.suppress(OSError):
-            os.unlink(self._path)
-        if self._dir is not None:
-            with contextlib.suppress(OSError):
-                os.rmdir(self._dir)
+        """Stop serving and remove the socket. Terminal and idempotent.
+
+        Returns once the server has stopped, also when another thread's ``close``
+        is the one that stops it. Every call in flight is cancelled, and nothing
+        listens on the socket any more, including for a guest that still has it
+        bound. A handler thread that is still running is not waited for. A server
+        that has not stopped after ``_STOP_TIMEOUT`` seconds is logged at
+        ``WARNING`` and left.
+        """
+        with self._lock:
+            server, self._server = self._server, None
+            serving = self._stage is _lifecycle.Stage.SERVING
+            self._stage = _lifecycle.Stage.CLOSED
+        if server is None:
+            self._released.wait()
+            return
+        self._release(server, bound=serving)
+
+    def _release(self, server: grpc.Server, *, bound: bool) -> None:
+        """Tear the hatch down, in the one call that moved it to closed."""
+        try:
+            if bound:
+                if not server.stop(0).wait(_STOP_TIMEOUT):
+                    log.warning('grpc hatch at %s had not stopped %g s after its close', self._path, _STOP_TIMEOUT)
+                with contextlib.suppress(OSError):
+                    os.unlink(self._path)
+                log.info('grpc hatch at %s stopped', self._path)
+            if self._dir is not None:
+                with contextlib.suppress(OSError):
+                    os.rmdir(self._dir)
+        finally:
+            self._released.set()

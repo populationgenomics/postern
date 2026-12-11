@@ -136,14 +136,14 @@ def test_a_verdict_handed_to_a_closing_hatch_is_still_reaped() -> None:
         verdict = splice_subprocess(['sh', '-c', 'exec sleep 30'])(stream)
         assert isinstance(verdict, Process)
         started.append(verdict)
-        hatch._closing = True
+        hatch.close()
         return verdict
 
     hatch._handler = handler
     hatch.start()
     try:
-        # One connection: setting _closing also retires the accept loop, which is
-        # exactly the race being simulated, so a second dial would never land.
+        # One connection: the close also retires the accept loop, so a second dial
+        # would never land.
         conn = socket.socket(socket.AF_UNIX)
         conn.connect(hatch.socket_path)
         conn.close()

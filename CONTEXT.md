@@ -31,7 +31,9 @@ gates the host opens.
   channel to the outside (the other is a **PortForward**). A `Protocol`
   (`socket_path`, `accepting()`) the Sandbox binds in and nothing else. The
   security boundary is not a permission flag but *what the hatch exposes*. Two
-  adapters: `GrpcHatch` and `StreamHatch`.
+  adapters: `GrpcHatch` and `StreamHatch`, with one lifecycle (`_lifecycle.py`):
+  idle until the first `accepting()`, which binds the socket; serving until
+  `close()`; closed for good after it. Any thread may make either call.
 
 - **GrpcHatch** — the gRPC adapter of the Hatch seam. Serves host-provided
   servicers over the sandbox's Unix domain socket, gated by a method
