@@ -432,9 +432,11 @@ def _stub_binds(
 
 _T = typing.TypeVar('_T')
 
-# How long a launch waits for bwrap to report the init's pid. bwrap writes it once
-# it has cloned the guest, within milliseconds; one that fails first closes the
-# pipe, so this bounds only a bwrap that hangs.
+# How long a launch waits for bwrap to report the init's pid, and with forwards as
+# long again for the init to say that it runs. bwrap writes the pid once it has
+# cloned the guest and execs the init once it has set the sandbox up, each within
+# milliseconds; one that fails first closes the channel, so this bounds only a
+# bwrap that hangs.
 _INFO_TIMEOUT_S = 30.0
 # How long postern-listen may take to open a launch's ports, and the handlers to
 # take all of them: each is a few syscalls, so these bound only a hung process.
@@ -692,8 +694,26 @@ def _require_init_control() -> None:
         )
 
 
+def _init_runs(hold: socket.socket) -> bool:
+    """Wait for the guest's init to say on ``hold`` that it runs, which it does once bwrap has set the sandbox up.
+
+    Returns:
+        False if every other end of ``hold`` closed first: bwrap could not set the
+        sandbox up and started no init, and reports why itself.
+
+    Raises:
+        IsolationError: If neither happens in time.
+    """
+    hold.settimeout(_INFO_TIMEOUT_S)
+    try:
+        return hold.recv(1) != b''
+    except TimeoutError as exc:
+        raise IsolationError(f'bwrap did not start the guest init within {_INFO_TIMEOUT_S}s') from exc
+
+
 def _spawn(
     cmd: list[str],
+    entrypoint: list[str],
     *,
     seccomp_fd: int | None,
     profile: SandboxProfile,
@@ -703,21 +723,30 @@ def _spawn(
 ) -> _process.Launch:
     """Start bwrap and take hold of the guest's init. Not on the caller's thread: see :class:`_Job`.
 
-    ``cmd`` is the bwrap command line, with ``cmd[0]`` bwrap itself and any
-    ``--seccomp`` naming :data:`_SECCOMP_SLOT`, where ``seccomp_fd`` lands;
-    ``--info-fd`` is added here. With ``forwards``, so is ``--block-fd``: the guest
-    is held before its init until :func:`_forward_ports` has handed each port's
-    listener, with ``launch_token``, to its handler, whose control connections
-    go on ``resources``. On any
-    failure, whatever was started is killed before this raises — except an init
-    that could not be held, which only killing bwrap can reach: one already past
-    ``--die-with-parent`` dies with it, one not yet past it does not. Only
+    ``cmd`` is the bwrap command line up to its ``--``, with ``cmd[0]`` bwrap
+    itself and any ``--seccomp`` naming :data:`_SECCOMP_SLOT`, where ``seccomp_fd``
+    lands; ``--info-fd`` is added here. ``entrypoint`` is the command line of the
+    guest's init, which bwrap execs once it has set the sandbox up.
+
+    With ``forwards``, ``--hold`` is added to the init's command line. bwrap
+    reports the init's pid before it sets anything up, so the pid does not say that
+    the sandbox exists; the init's byte on the hold does. Only then does
+    :func:`_forward_ports` hand each port's listener, with ``launch_token``, to its
+    handler, whose control connections go on ``resources``, and only after that is
+    the init told to start the command. A launch that bwrap cannot set up starts no
+    init: its handlers receive nothing, and bwrap reports why, as it does without
+    forwards.
+
+    On any failure, whatever was started is killed before this raises — except an
+    init that could not be held, which only killing bwrap can reach: one already
+    past ``--die-with-parent`` dies with it, one not yet past it does not. Only
     descriptor exhaustion gets that far, with pidfds known to work.
 
     Raises:
         IsolationError: If the init cannot be held by a pidfd, and so could not be
             reliably stopped; this install carries no launcher, or it cannot be
-            started or reports its own failure; or glibc's ``posix_spawn`` forks.
+            started or reports its own failure; glibc's ``posix_spawn`` forks; or,
+            with ``forwards``, bwrap neither starts the init nor fails in time.
         ChildProcessError: If something else in this process reaped bwrap.
         ConnectionError: If a forward's handler cannot be reached.
     """
@@ -729,9 +758,12 @@ def _spawn(
     if bwrap is None:
         raise RuntimeError(f'{cmd[0]} not found on PATH ({env["PATH"]})')
     info_read, info_write = os.pipe()
-    block_read, block_write = os.pipe() if forwards else (None, None)
+    hold, inits_end = socket.socketpair() if forwards else (None, None)
     try:
-        inherit = [fd for fd in (info_write, seccomp_fd, block_read) if fd is not None]
+        inherit = [
+            fd for fd in (info_write, seccomp_fd, None if inits_end is None else inits_end.fileno()) if fd is not None
+        ]
+        hold_flag = [] if inits_end is None else ['--hold', str(_process.FIRST_INHERITED + len(inherit) - 1)]
         argv = [
             launcher,
             '--close-from',
@@ -743,8 +775,11 @@ def _spawn(
             bwrap,
             '--info-fd',
             str(_INFO_SLOT),
-            *([] if block_read is None else ['--block-fd', str(_process.FIRST_INHERITED + len(inherit) - 1)]),
             *cmd[1:],
+            '--',
+            entrypoint[0],
+            *hold_flag,
+            *entrypoint[1:],
         ]
         try:
             launch = _spawner.call(
@@ -757,26 +792,29 @@ def _spawn(
             raise IsolationError(f'cannot start {launcher}: {exc}') from exc
         finally:
             os.close(info_write)
-            if block_read is not None:
-                os.close(block_read)
+            if inits_end is not None:
+                inits_end.close()
         try:
             held = _hold_init(info_read, launch.pid)
             if held is not None:
                 pid, launch.init_pidfd = held
-                if block_write is not None and _forward_ports(
-                    pid, launch.init_pidfd, forwards, token=launch_token, profile=profile, resources=resources
+                if (
+                    hold is not None
+                    and _init_runs(hold)
+                    and _forward_ports(
+                        pid, launch.init_pidfd, forwards, token=launch_token, profile=profile, resources=resources
+                    )
                 ):
-                    with contextlib.suppress(BrokenPipeError):  # the guest died during setup: bwrap reports why
-                        os.write(block_write, b'x')
+                    with contextlib.suppress(BrokenPipeError):  # the init was killed meanwhile
+                        hold.send(b'x')
         except BaseException:
-            # Before the block pipe closes: bwrap reads its end of file as a release.
             launch.discard()
             raise
         return launch
     finally:
         os.close(info_read)
-        if block_write is not None:
-            os.close(block_write)
+        if hold is not None:
+            hold.close()
 
 
 def _forward_ports(
@@ -791,8 +829,8 @@ def _forward_ports(
     """Open each forward's port in the guest's network namespace and hand its listener, with ``token``, to the handler.
 
     Returns:
-        False if the guest died in bwrap's setup first, which then reports why as
-        a launch with no forwards does; True once every handler has its listener.
+        False if the init has exited, as one killed from outside while it waits
+        does; True once every handler has its listener.
 
     Raises:
         IsolationError: If postern-listen fails.
@@ -821,7 +859,7 @@ def _open_ports(
     and only that uid owns the guest without ``CAP_SYS_PTRACE``.
 
     Returns:
-        The listeners, in ``ports`` order, or None if the guest has exited.
+        The listeners, in ``ports`` order, or None if the guest's init has exited.
 
     Raises:
         IsolationError: If postern-listen is missing, fails, or sends back other than one listener per port.
@@ -1069,7 +1107,8 @@ class Sandbox:
 
     ``forwards`` lists the TCP ports served in the guest by handlers on the host
     (:mod:`postern.forward`). Every launch opens each port from the host and hands
-    its listener to the handler before the guest starts.
+    its listener to the handler once bwrap has set the sandbox up and before the
+    guest's command starts. A launch that bwrap cannot set up hands over nothing.
     """
 
     def __init__(
@@ -1224,9 +1263,9 @@ class Sandbox:
             for key, val in (setenv or {}).items():
                 cmd += ['--setenv', key, val]
             cmd += extra_binds or []
-            cmd += ['--', *argv]
             launch = _spawn(
                 cmd,
+                argv,
                 seccomp_fd=None if seccomp is None else seccomp.fileno(),
                 profile=self._profile,
                 forwards=self._forwards,

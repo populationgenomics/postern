@@ -31,7 +31,9 @@ nothing of postern runs in the guest to serve the port.
     sandbox = Sandbox(profile, forwards=[PortForward(8080, '/run/files/control.sock')])
     sandbox.run(['curl', 'http://127.0.0.1:8080/x'], launch_token=b'launch-17')   # handoff.token
 
-The handler learns a launch has ended when postern closes that launch's control
+A handoff arrives once bwrap has set the launch's sandbox up and before the
+guest's command starts, so a launch that bwrap cannot set up sends none. The
+handler learns a launch has ended when postern closes that launch's control
 connection, which it does when the run is closed. A guest's namespace going away
 does not close a socket in it, so without that signal a handler would hold every
 launch's listener for good.

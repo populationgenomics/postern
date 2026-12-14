@@ -4,9 +4,12 @@ Require Linux + bubblewrap. The init is the one the wheel carries, or in a sourc
 checkout the one ``conftest`` builds for the session.
 """
 
+import socket
+import subprocess
+
 import pytest
 
-from postern import Sandbox, SandboxProfile, available
+from postern import Sandbox, SandboxProfile, _sandbox, available
 
 pytestmark = pytest.mark.skipif(not available(), reason='requires Linux + bubblewrap')
 
@@ -132,6 +135,26 @@ def test_init_needs_no_interpreter_for_run_or_run_bash():
     sandbox = Sandbox(SandboxProfile(python='/nonexistent/python3'))
     assert sandbox.run_bash('echo no-python-needed').stdout.strip() == 'no-python-needed'
     assert sandbox.run(['echo', 'argv']).stdout.strip() == 'argv'
+
+
+def test_an_init_whose_hold_the_host_closes_unanswered_never_starts_the_command():
+    # What a worker that dies between starting a launch and letting its command run leaves behind.
+    hold, inits_end = socket.socketpair()
+    with hold, inits_end:
+        # The command is the init's own --version: it needs nothing else in the sandbox, and prints if it runs.
+        argv = ['bwrap', '--ro-bind', str(_sandbox._PACKAGED_INIT), '/init', '/init']
+        argv += ['--hold', str(inits_end.fileno()), '--', '/init', '--version']
+        with subprocess.Popen(
+            argv, pass_fds=[inits_end.fileno()], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        ) as init:
+            inits_end.close()
+            hold.settimeout(30)
+            assert hold.recv(1) == b'\0', 'the init never said that it runs'
+            hold.close()
+            printed, complaint = init.communicate(timeout=30)
+    assert init.returncode == 1
+    assert printed == ''
+    assert 'the host closed it' in complaint
 
 
 def test_verify_accepts_the_init_it_was_built_with():

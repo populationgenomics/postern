@@ -2,8 +2,8 @@
  * postern-listen: open a guest's forwarded ports, from the host.
  *
  * The worker starts this through postern-launch (which closes stray descriptors
- * and makes any uid drop the launch makes), after bwrap has built the guest's
- * namespaces and while --block-fd still holds the guest before its init. It opens
+ * and makes any uid drop the launch makes), after bwrap has set the sandbox up
+ * and while the guest's init still holds the command (its --hold). It opens
  * the guest's network namespace through /proc/--pid, joins it, opens one
  * listening TCP socket per --port, and sends them all back over --send with
  * SCM_RIGHTS, in --port order. Then it exits: the sockets stay in the guest's
@@ -15,8 +15,8 @@
  * whose bwrap drops to host_uid would need CAP_SYS_PTRACE, which containers drop.
  * --pidfd, a pidfd on the same process, vouches for the namespace: polled after
  * the open, not yet readable means the process has not exited, so the pid was
- * still its. Readable means the guest died in bwrap's setup: exit 3, and bwrap
- * reports why.
+ * still its. Readable means the init has exited, as one killed from outside
+ * while it waits does: exit 3.
  *
  * Joining takes a single-threaded process (setns refuses CLONE_NEWUSER to a
  * threaded one), which is why this is a program and not a call in the worker. It
@@ -28,13 +28,12 @@
  * Each socket is bound to the wildcard address, dual-stack (::, taking IPv4 as
  * mapped addresses), so a client resolving localhost to ::1 reaches it as one
  * using 127.0.0.1 does. A kernel without IPv6 gets 0.0.0.0. Not a loopback
- * address: bwrap reports the guest's pid before it brings the loopback interface
- * up, so none may exist yet, and a wildcard bind needs none. The guest's only
- * interface is its loopback, so the two reach the same place once it is up.
+ * address: one socket cannot be bound to both ::1 and 127.0.0.1. The guest's only
+ * interface is its loopback, so the wildcard reaches no further.
  *
  * Input is the host's argv and descriptors, and the namespace link under /proc
- * of a guest that has run no code yet: --block-fd holds it before its init, so
- * nothing the guest does reaches this process. A failure exits 125 with the reason on stderr and sends nothing.
+ * of a guest that has run no code but postern's init yet: the init holds the
+ * command, so nothing the guest does reaches this process. A failure exits 125 with the reason on stderr and sends nothing.
  *
  * Usage:
  *   postern-listen --version

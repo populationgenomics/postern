@@ -317,8 +317,11 @@ one. So postern opens the port inside the guest's namespace from the host and
 gives the listening socket to the handler, which accepts the guest's connections
 on it directly. No byte passes through postern or a relay in the guest. Per launch:
 
-1. bwrap starts with `--block-fd`, which holds the guest before its init, and
-   reports the init's pid on `--info-fd` as every launch does.
+1. bwrap reports the init's pid on `--info-fd` as every launch's does: once it
+   has created the guest's namespaces, before it mounts anything. So the pid
+   arrives before the sandbox exists. bwrap execs the init as its last step, and
+   with forwards the init (`--hold`) tells postern that it runs and holds the
+   command until postern answers.
 2. postern runs `postern-listen` (`_listen.c`) through `postern-launch`, so at
    the same uid as bwrap, which owns the guest: `/proc/<pid>/ns` is ptrace-gated,
    and a root worker whose bwrap drops to `host_uid` would otherwise need
@@ -329,13 +332,16 @@ on it directly. No byte passes through postern or a relay in the guest. Per laun
    opens one listener per port on the dual-stack wildcard `::` (`0.0.0.0` on a
    kernel without IPv6), and sends them back over a socket pair. So `127.0.0.1`
    and `::1` both reach it. A wildcard rather than a loopback address because
-   bwrap reports the pid before it brings loopback up; loopback is the guest's
-   only interface either way.
+   one socket cannot be bound to both; loopback is the guest's only interface
+   either way.
 3. postern connects to each handler's control socket and sends its listener
-   (`SCM_RIGHTS`), the guest port, and the launch's token, then releases the
-   guest. A handler that cannot be reached within 10 s, shared across all of a
-   launch's forwards, fails the launch before the guest runs. A guest that dies in bwrap's setup first is reported as
-   any launch's is, with bwrap's own error.
+   (`SCM_RIGHTS`), the guest port, and the launch's token, then lets the init
+   start the command. A handler that cannot be reached within 10 s, shared across all of a
+   launch's forwards, fails the launch before the guest runs. A launch that bwrap
+   cannot set up (a required bind whose source is missing, a namespace it may not
+   create) starts no init, so no handler receives anything for it: a handoff means
+   that the launch's sandbox was set up. Such a launch is reported as any launch's
+   is, with bwrap's status and its own error.
 4. When the run is closed, postern closes the launch's control connections, which
    the handler sees closed: `Handoff.accept()` returns `None`. A
    namespace that goes away does not close a socket in it, so this is the
