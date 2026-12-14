@@ -53,8 +53,8 @@ _SHIM_SRC = str(pathlib.Path(__file__).with_name('_guest.py'))
 _PACKAGED_INIT = pathlib.Path(__file__).with_name('_bin') / 'postern-init'
 _PACKAGED_LAUNCH = pathlib.Path(__file__).with_name('_bin') / 'postern-launch'
 _PACKAGED_LISTEN = pathlib.Path(__file__).with_name('_bin') / 'postern-listen'
-# Where the launch puts the descriptors bwrap reads, in this order; postern-launch
-# closes every one above.
+# Where the launch puts the descriptors bwrap reads, in this order, and with
+# forwards the init's hold after them; postern-launch closes every one above.
 _INFO_SLOT = _process.FIRST_INHERITED
 _SECCOMP_SLOT = _INFO_SLOT + 1
 # The largest uid or gid: one more is (uid_t)-1, which the set*id calls read as "unchanged".
@@ -265,7 +265,9 @@ class SandboxProfile:
             being static, it needs nothing from ``rootfs``. It is only ever
             executed inside the sandbox, never on the host. Must be absolute.
             :meth:`Sandbox.verify` refuses one built from a different postern
-            version.
+            version. With ``forwards`` it must implement ``--hold``, as one built
+            from this version does: only the init keeps the command from starting
+            before the ports are handed over.
     """
 
     workspace: pathlib.Path | None = None
@@ -698,8 +700,11 @@ def _init_runs(hold: socket.socket) -> bool:
     """Wait for the guest's init to say on ``hold`` that it runs, which it does once bwrap has set the sandbox up.
 
     Returns:
-        False if every other end of ``hold`` closed first: bwrap could not set the
-        sandbox up and started no init, and reports why itself.
+        True once the init's byte arrives. False if every other end of ``hold``
+        closed without it, so no byte can follow. Then bwrap could not set the
+        sandbox up and reports why itself, or the init ended before it wrote: one
+        that was killed, or one built before ``--hold`` existed, which exits with
+        its usage error.
 
     Raises:
         IsolationError: If neither happens in time.
@@ -757,43 +762,46 @@ def _spawn(
     bwrap = shutil.which(cmd[0], path=env['PATH'])
     if bwrap is None:
         raise RuntimeError(f'{cmd[0]} not found on PATH ({env["PATH"]})')
-    info_read, info_write = os.pipe()
-    hold, inits_end = socket.socketpair() if forwards else (None, None)
-    try:
-        inherit = [
-            fd for fd in (info_write, seccomp_fd, None if inits_end is None else inits_end.fileno()) if fd is not None
-        ]
-        hold_flag = [] if inits_end is None else ['--hold', str(_process.FIRST_INHERITED + len(inherit) - 1)]
-        argv = [
-            launcher,
-            '--close-from',
-            str(_process.FIRST_INHERITED + len(inherit)),
-            '--error-fd',
-            str(_INFO_SLOT),
-            *bwrap_credentials(profile, os.geteuid()),
-            '--',
-            bwrap,
-            '--info-fd',
-            str(_INFO_SLOT),
-            *cmd[1:],
-            '--',
-            entrypoint[0],
-            *hold_flag,
-            *entrypoint[1:],
-        ]
-        try:
-            launch = _spawner.call(
-                functools.partial(_process.spawn, launcher, argv, env=env, inherit=inherit),
-                _process.Launch.discard,
-            )
-        except ChildProcessError:
-            raise  # the process's own child handling, not the platform's isolation
-        except OSError as exc:
-            raise IsolationError(f'cannot start {launcher}: {exc}') from exc
-        finally:
-            os.close(info_write)
-            if inits_end is not None:
-                inits_end.close()
+    with contextlib.ExitStack() as our_ends:
+        with contextlib.ExitStack() as childs_ends:
+            info_read, info_write = os.pipe()
+            our_ends.callback(os.close, info_read)
+            childs_ends.callback(os.close, info_write)
+            inherit = [fd for fd in (info_write, seccomp_fd) if fd is not None]
+            hold: socket.socket | None = None
+            hold_flag: list[str] = []
+            if forwards:
+                hold, inits_end = socket.socketpair()
+                our_ends.enter_context(hold)
+                childs_ends.enter_context(inits_end)
+                hold_flag = ['--hold', str(_process.FIRST_INHERITED + len(inherit))]
+                inherit.append(inits_end.fileno())
+            argv = [
+                launcher,
+                '--close-from',
+                str(_process.FIRST_INHERITED + len(inherit)),
+                '--error-fd',
+                str(_INFO_SLOT),
+                *bwrap_credentials(profile, os.geteuid()),
+                '--',
+                bwrap,
+                '--info-fd',
+                str(_INFO_SLOT),
+                *cmd[1:],
+                '--',
+                entrypoint[0],
+                *hold_flag,
+                *entrypoint[1:],
+            ]
+            try:
+                launch = _spawner.call(
+                    functools.partial(_process.spawn, launcher, argv, env=env, inherit=inherit),
+                    _process.Launch.discard,
+                )
+            except ChildProcessError:
+                raise  # the process's own child handling, not the platform's isolation
+            except OSError as exc:
+                raise IsolationError(f'cannot start {launcher}: {exc}') from exc
         try:
             held = _hold_init(info_read, launch.pid)
             if held is not None:
@@ -811,10 +819,6 @@ def _spawn(
             launch.discard()
             raise
         return launch
-    finally:
-        os.close(info_read)
-        if hold is not None:
-            hold.close()
 
 
 def _forward_ports(

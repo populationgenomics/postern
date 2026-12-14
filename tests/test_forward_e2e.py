@@ -233,8 +233,8 @@ def test_the_guest_inherits_no_launch_descriptors(echo):
         ['python3', '-c', listing], timeout=30
     )
     assert result.ok, result.stderr
-    extra = set(result.stdout.split()) - {'0', '1', '2'}
-    assert len(extra) <= 1, result.stdout  # the listing's own descriptor on /proc/self/fd
+    # 3 is the listing's own descriptor on /proc/self/fd, the lowest free one.
+    assert result.stdout.split() == ['0', '1', '2', '3']
 
 
 def test_the_guest_still_has_no_route_out(echo):
@@ -321,6 +321,18 @@ def test_a_launch_whose_init_never_says_that_it_runs_raises(tmp_path, monkeypatc
     sandbox = Sandbox(SandboxProfile(init=str(init)), forwards=[PortForward(8080, tmp_path / 'handler.sock')])
     with pytest.raises(IsolationError, match=r'did not start the guest init within 1\.0s'):
         sandbox.start(['true'])
+
+
+def test_a_launch_that_cannot_make_its_hold_leaves_no_descriptor_open(tmp_path, monkeypatch):
+    def out_of_descriptors(*_args: object, **_kwargs: object) -> None:
+        raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+
+    sandbox = Sandbox(SandboxProfile(), forwards=[PortForward(8080, tmp_path / 'handler.sock')])
+    monkeypatch.setattr(_sandbox.socket, 'socketpair', out_of_descriptors)
+    before = sorted(os.listdir('/proc/self/fd'))
+    with pytest.raises(OSError, match='Too many open files'):
+        sandbox.start(['true'])
+    assert sorted(os.listdir('/proc/self/fd')) == before
 
 
 def test_a_guest_port_in_use_by_another_forward_is_refused_up_front(tmp_path):
