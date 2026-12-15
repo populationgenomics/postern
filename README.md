@@ -314,6 +314,12 @@ thread that starts the launch, and an exception from it fails that launch
 unchanged. Register every servicer before the first launch. None of these
 threads may `os.fork()`.
 
+**Closing.** Closing a launch's `Process` aborts the guest's calls and waits up to
+5 seconds for the servicer methods still running to return, so a closed launch
+has nothing of its own left running. A method that outlives the wait is logged
+at `WARNING` and returns on its thread whenever it does. A method that closes its
+own launch is not waited for by itself.
+
 **The socket.** Each launch's socket is bound in a directory made for that launch
 under `TMPDIR`, which only the controller can enter (mode 0700). The socket is
 mode 0600 and owned by the guest's host uid, the one uid that has to connect to
@@ -581,8 +587,8 @@ caller stops it for `start*`.
   gRPC method called that is not on the allowlist: in correct operation the guest
   only calls what the host allowlisted, so it is either a misconfigured allowlist
   or a guest probing the boundary. And a launch's gRPC server that has not
-  stopped 5 seconds after the launch ended, which the close does not wait past:
-  one line per launch at most.
+  stopped, or servicer method that has not returned, 5 seconds after the launch
+  ended, which the close does not wait past: one line per launch at most.
 - **`INFO`** — a hatch starting and stopping: two lines per hatch per run, for
   both `GrpcHatch` and `UnixSocketHatch`. A hatch that failed to start logs
   neither.

@@ -4,12 +4,14 @@ Uses raw generic handlers (no generated stubs) so it runs anywhere grpcio is
 installed; no bubblewrap needed (this exercises the hatch's server, not the sandbox).
 """
 
+import contextlib
 import logging
 import os
 import shutil
 import socket
 import tempfile
 import threading
+import time
 
 import grpc
 import pytest
@@ -42,6 +44,16 @@ def _call(path, method, payload):
     with grpc.insecure_channel(f'unix:{path}') as channel:
         stub = channel.unary_unary(method, request_serializer=bytes, response_deserializer=bytes)
         return stub(payload, timeout=15)
+
+
+def _calling(path):
+    """A thread calling the allowed method, whose call may be aborted under it."""
+
+    def call():
+        with contextlib.suppress(grpc.RpcError):
+            _call(path, _ALLOWED, b'')
+
+    return threading.Thread(target=call)
 
 
 @pytest.fixture
@@ -174,3 +186,79 @@ def test_a_server_that_does_not_stop_is_warned_of_and_does_not_hold_the_launch(l
 def test_a_pool_size_no_pool_can_have_is_refused_when_the_hatch_is_built(max_workers, error):
     with pytest.raises(error, match=r'GrpcHatch\.max_workers must be'):
         GrpcHatch(allowlist=set(), max_workers=max_workers)
+
+
+def test_ending_a_launch_waits_for_a_servicer_method_still_running(launch_dir):
+    entered, finished = threading.Event(), threading.Event()
+
+    def slow(request, _context):
+        entered.set()
+        time.sleep(0.3)
+        finished.set()
+        return request
+
+    hatch = GrpcHatch(allowlist={_ALLOWED})
+    hatch.add_servicer(_register, slow)
+    path = os.path.join(launch_dir, 'hatch.sock')
+    caller = _calling(path)
+    with hatch.serving(path, b''):
+        caller.start()
+        assert entered.wait(15)
+    assert finished.is_set(), 'the launch ended with its servicer method still running'
+    caller.join()
+
+
+def test_a_servicer_method_that_outlives_the_wait_is_warned_of_and_left_running(launch_dir, monkeypatch, caplog):
+    entered, release = threading.Event(), threading.Event()
+
+    def stuck(request, _context):
+        entered.set()
+        release.wait(30)
+        return request
+
+    hatch = GrpcHatch(allowlist={_ALLOWED})
+    hatch.add_servicer(_register, stuck)
+    monkeypatch.setattr(postern.grpc, '_STOP_TIMEOUT', 0.2)
+    path = os.path.join(launch_dir, 'hatch.sock')
+    caller = _calling(path)
+    try:
+        with caplog.at_level(logging.WARNING, logger='postern.grpc'), hatch.serving(path, b''):
+            caller.start()
+            assert entered.wait(15)
+        assert [r.getMessage() for r in caplog.records] == [
+            f'grpc hatch at {path} stopped with 1 servicer method(s) still running after 0.2 s'
+        ]
+    finally:
+        release.set()
+        caller.join()
+
+
+def test_a_servicer_method_that_ends_its_own_launch_does_not_wait_for_itself(launch_dir, caplog):
+    launch = contextlib.ExitStack()
+    took = []
+    closed = threading.Event()
+
+    def closing(request, _context):
+        began = time.monotonic()
+        try:
+            launch.close()
+        finally:
+            took.append(time.monotonic() - began)
+            closed.set()
+        return request
+
+    hatch = GrpcHatch(allowlist={_ALLOWED})
+    hatch.add_servicer(_register, closing)
+    path = os.path.join(launch_dir, 'hatch.sock')
+    caller = _calling(path)
+    with caplog.at_level(logging.WARNING, logger='postern.grpc'):
+        launch.enter_context(hatch.serving(path, b''))
+        try:
+            caller.start()
+            # The guest's call ends when the server stops, which is before the method has finished closing.
+            assert closed.wait(15)
+        finally:
+            launch.close()
+            caller.join()
+    assert took[0] < 2
+    assert caplog.records == []

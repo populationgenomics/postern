@@ -60,7 +60,8 @@ gates the host opens.
   **allowlist**. The servicer runs in the controller; the guest calls
   it with a generated stub over `unix:$POSTERN_HATCH`. Configuration only: each
   launch gets a `grpc.Server`, listener and thread pool of its own, which its
-  **Process** stops. A servicer is one object for every launch, or made per
+  **Process** stops, waiting up to 5 seconds for the servicer methods still
+  running. A servicer is one object for every launch, or made per
   launch by a factory called with the launch token. Requires the `grpc` extra.
 
 - **Socket directory** — where the sockets of the hatches served per launch are

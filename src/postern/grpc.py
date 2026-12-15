@@ -38,6 +38,8 @@ from __future__ import annotations
 import contextlib
 import logging
 import os
+import threading
+import time
 import typing
 from collections.abc import Callable, Generator
 from concurrent import futures
@@ -50,7 +52,7 @@ log = logging.getLogger(__name__)
 
 _Servicer = typing.TypeVar('_Servicer')
 
-# How long ending a launch waits for its server to stop.
+# How long ending a launch waits for its server to stop and its servicer methods to return.
 _STOP_TIMEOUT = 5.0
 
 
@@ -91,6 +93,11 @@ class GrpcHatch:
     pool, started before the guest's command runs and stopped when the launch's
     `postern.Process` is closed. Nothing of the server is shared between two
     launches. Register every servicer before the first launch.
+
+    Closing a launch aborts the guest's calls and then waits up to 5 seconds for
+    the servicer methods still running to return, so that a closed launch has
+    nothing of its own left running. One that outlives the wait is logged at
+    WARNING and left to return on its thread.
 
     Threads. A servicer's methods run on its launch's pool, up to ``max_workers``
     at once. A servicer registered with :meth:`add_servicer` is the one object
@@ -143,37 +150,64 @@ class GrpcHatch:
 
         The block is entered with the socket bound and the server started, and left
         with the listener down and the socket file removed. A call still in a
-        servicer method then is aborted for the guest, and the method is left to
-        return on its thread: it is not waited for. A server that has not stopped
-        in 5 seconds is logged at WARNING and left behind, so that ending a launch
-        is bounded.
+        servicer method then is aborted for the guest, and the method is waited
+        for. The whole of that is bounded at 5 seconds: a server that has not
+        stopped by then, or a method that has not returned, is logged at WARNING
+        and left behind. A servicer method that ends its own launch is not waited
+        for by itself.
 
         Args:
             socket_path: Where to bind, in a directory only the caller can reach:
                 the caller sets the socket's mode and owner once this has bound it.
             launch_token: What each servicer factory is called with.
         """
-        pool = futures.ThreadPoolExecutor(max_workers=self._max_workers, thread_name_prefix='postern-grpc')
+        # Each worker adds itself as it starts: the pool has no public list of its threads.
+        workers: list[threading.Thread] = []
+        pool = futures.ThreadPoolExecutor(
+            max_workers=self._max_workers,
+            thread_name_prefix='postern-grpc',
+            initializer=lambda: workers.append(threading.current_thread()),
+        )
         server = grpc.server(pool, interceptors=[_Allowlist(self._allowlist)])
         started = False
         try:
+            for registration in tuple(self._registrations):
+                registration(launch_token, server)
+            server.add_insecure_port(f'unix:{socket_path}')
+            server.start()
+            started = True
+            log.info('grpc hatch serving at %s', socket_path)
+            yield
+        finally:
+            deadline = time.monotonic() + _STOP_TIMEOUT
             try:
-                for registration in tuple(self._registrations):
-                    registration(launch_token, server)
-                server.add_insecure_port(f'unix:{socket_path}')
-                server.start()
-                started = True
-                log.info('grpc hatch serving at %s', socket_path)
-                yield
-            finally:
                 # Waited for, so the listener is down when this returns; stop() on a server never started is a no-op.
                 stopped = server.stop(0).wait(_STOP_TIMEOUT)
                 with contextlib.suppress(FileNotFoundError):
                     os.unlink(socket_path)
-                if not stopped:
-                    log.warning('grpc hatch at %s had not stopped after %g s', socket_path, _STOP_TIMEOUT)
-                elif started:
-                    log.info('grpc hatch at %s stopped', socket_path)
-        finally:
-            # grpc never shuts down the pool it is given.
-            pool.shutdown(wait=False, cancel_futures=True)
+            finally:
+                # grpc never shuts down the pool it is given. An idle worker ends at once.
+                pool.shutdown(wait=False, cancel_futures=True)
+            running = _outliving(workers, deadline)
+            if not stopped:
+                log.warning('grpc hatch at %s had not stopped after %g s', socket_path, _STOP_TIMEOUT)
+            elif running:
+                log.warning(
+                    'grpc hatch at %s stopped with %d servicer method(s) still running after %g s',
+                    socket_path,
+                    running,
+                    _STOP_TIMEOUT,
+                )
+            elif started:
+                log.info('grpc hatch at %s stopped', socket_path)
+
+
+def _outliving(workers: list[threading.Thread], deadline: float) -> int:
+    """Wait until ``deadline`` for ``workers`` to end, and count those that have not.
+
+    The calling thread is left out: a servicer method that closes its own launch cannot wait for itself.
+    """
+    others = [worker for worker in tuple(workers) if worker is not threading.current_thread()]
+    for worker in others:
+        worker.join(max(0.0, deadline - time.monotonic()))
+    return sum(worker.is_alive() for worker in others)
