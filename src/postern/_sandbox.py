@@ -566,20 +566,19 @@ class _Job(typing.Generic[_T]):
         try:
             self._done.wait()
         except BaseException:
-            with self._lock:
-                self._abandoned = True
-                arrived = self._done.is_set() and self._error is None
-            if arrived:
-                self._discard(typing.cast('_T', self._value))
+            self.abandon()
             raise
         if self._error is not None:
             raise self._error
         return typing.cast('_T', self._value)
 
-    def in_thread(self, name: str) -> _T:
-        """Run the call on a new thread of its own and return :meth:`result`."""
-        threading.Thread(target=self.run, name=name, daemon=True).start()
-        return self.result()
+    def abandon(self) -> None:
+        """Give the result up: it is discarded here if it has arrived, or by :meth:`run` when it does."""
+        with self._lock:
+            self._abandoned = True
+            arrived = self._done.is_set() and self._error is None
+        if arrived:
+            self._discard(typing.cast('_T', self._value))
 
 
 class _Spawner:
@@ -1385,28 +1384,39 @@ class Sandbox:
         """Launch ``argv`` under bwrap and hand back the running :class:`Process`.
 
         ``resources`` (the hatches' serving contexts and handoffs) passes to the
-        Process, which closes it when the run is closed; on any failure it is
-        closed here. The launch runs whole on a thread of its own, through to the
-        Process that owns it, so an interrupt cannot leave a guest between the
-        two; that thread is the one each of ``handoffs`` is made on.
+        Process, which closes it when the run is closed. The launch runs whole on
+        a thread of its own, through to the Process that owns it, so an interrupt
+        cannot leave a guest between the two; that thread is the one each of
+        ``handoffs`` is made on. ``resources`` is that thread's from here: a
+        launch that fails closes it there, and an interrupt of the caller's wait
+        leaves it to the launch, whose Process is discarded when it arrives.
         """
-        job = _Job(
-            functools.partial(
-                self._launch,
-                argv,
-                setenv=setenv,
-                extra_binds=extra_binds,
-                handoffs=handoffs,
-                launch_token=launch_token,
-                resources=resources,
-            ),
-            _discard_process,
-        )
+
+        def launch() -> _process.Process:
+            try:
+                return self._launch(
+                    argv,
+                    setenv=setenv,
+                    extra_binds=extra_binds,
+                    handoffs=handoffs,
+                    launch_token=launch_token,
+                    resources=resources,
+                )
+            except BaseException:
+                resources.close()
+                raise
+
+        job = _Job(launch, _discard_process)
+        thread = threading.Thread(target=job.run, name='postern-start', daemon=True)
         try:
-            return job.in_thread('postern-start')
-        except BaseException:
-            resources.close()
+            thread.start()
+        except RuntimeError:
+            resources.close()  # no thread was started, so no launch will
             raise
+        except BaseException:
+            job.abandon()  # started, and interrupted before it said so
+            raise
+        return job.result()
 
     def _launch(
         self,
