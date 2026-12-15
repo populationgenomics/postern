@@ -278,31 +278,32 @@ def test_a_guest_that_dies_in_setup_reports_bwraps_error(echo):
     assert 'nonexistent-bind-source' in result.stderr
 
 
-def _with_a_missing_bind_source(tmp_path: pathlib.Path) -> SandboxProfile:
+def _with_a_missing_bind_source(tmp_path: pathlib.Path, _patch: pytest.MonkeyPatch) -> SandboxProfile:
     return SandboxProfile(required_ro_binds=[(str(tmp_path / 'missing'), '/x')])
 
 
-def _with_a_bind_target_that_cannot_be_made(tmp_path: pathlib.Path) -> SandboxProfile:
+def _with_a_bind_target_that_cannot_be_made(tmp_path: pathlib.Path, _patch: pytest.MonkeyPatch) -> SandboxProfile:
     # /usr is bound read-only, so bwrap cannot make a mount point under it. bwrap
     # makes its binds in order, so this fails after every bind before it was made.
     return SandboxProfile(required_ro_binds=[(str(tmp_path), '/usr/postern-no-such-mount-point')])
 
 
-def _with_an_init_that_cannot_be_executed(tmp_path: pathlib.Path) -> SandboxProfile:
+def _with_an_init_that_cannot_be_executed(tmp_path: pathlib.Path, patch: pytest.MonkeyPatch) -> SandboxProfile:
     init = tmp_path / 'init'
     init.write_bytes(b'')
     init.chmod(0o644)
-    return SandboxProfile(init=str(init))
+    patch.setattr(_sandbox, '_PACKAGED_INIT', init)
+    return SandboxProfile()
 
 
 @pytest.mark.parametrize(
     'profile',
     [_with_a_missing_bind_source, _with_a_bind_target_that_cannot_be_made, _with_an_init_that_cannot_be_executed],
 )
-def test_a_launch_that_bwrap_cannot_set_up_hands_its_handler_nothing(echo, tmp_path, profile):
+def test_a_launch_that_bwrap_cannot_set_up_hands_its_handler_nothing(echo, tmp_path, monkeypatch, profile):
     handler = echo('files')
     forwards = [PortForward(8080, handler.receiver.path)]
-    with Sandbox(profile(tmp_path), forwards=forwards) as broken:
+    with monkeypatch.context() as patch, Sandbox(profile(tmp_path, patch), forwards=forwards) as broken:
         result = broken.run(['true'], timeout=30, launch_token=b'cannot-set-up')
     assert not result.ok
     assert result.stderr.startswith('bwrap: '), result.stderr
@@ -318,22 +319,25 @@ def test_a_launch_whose_init_never_says_that_it_runs_raises(tmp_path, monkeypatc
     init.write_text('#!/bin/sh\nexec sleep 60\n')
     init.chmod(0o755)
     monkeypatch.setattr(_sandbox, '_INFO_TIMEOUT_S', 1.0)
+    monkeypatch.setattr(_sandbox, '_PACKAGED_INIT', init)
     with (
-        Sandbox(SandboxProfile(init=str(init)), forwards=[PortForward(8080, tmp_path / 'handler.sock')]) as sandbox,
+        Sandbox(SandboxProfile(), forwards=[PortForward(8080, tmp_path / 'handler.sock')]) as sandbox,
         pytest.raises(IsolationError, match=r'did not start the guest init within 1\.0s'),
     ):
         sandbox.start(['true'])
 
 
-def test_an_init_that_ends_without_saying_that_it_runs_hands_its_handler_nothing(echo, tmp_path):
+def test_an_init_that_ends_without_saying_that_it_runs_hands_its_handler_nothing(echo, tmp_path, monkeypatch):
     # What an init built before --hold existed does with the flag.
     init = tmp_path / 'init'
     init.write_text('#!/bin/sh\necho "usage: postern-init" >&2\nexit 2\n')
     init.chmod(0o755)
     handler = echo('files')
     forwards = [PortForward(8080, handler.receiver.path)]
-    with Sandbox(SandboxProfile(init=str(init)), forwards=forwards) as stale:
-        result = stale.run(['true'], timeout=30, launch_token=b'stale-init')
+    with monkeypatch.context() as patch:
+        patch.setattr(_sandbox, '_PACKAGED_INIT', init)
+        with Sandbox(SandboxProfile(), forwards=forwards) as stale:
+            result = stale.run(['true'], timeout=30, launch_token=b'stale-init')
     assert result.returncode == 2
     assert result.stderr == 'usage: postern-init\n'
     # The handler takes handoffs in the order they were sent, so one from the stale launch would come first.
@@ -381,14 +385,18 @@ def _wait_for(condition: Callable[[], bool], timeout: float = 10) -> None:
 
 @pytest.fixture
 def reachable_binaries(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
-    """Copies of the init and port opener a uid-dropped process can reach: pytest's temp root is 0700."""
+    """The init and port opener every launch here uses, where a uid-dropped process can reach them.
+
+    pytest's temp root is 0700. Yields the init's path, for a child interpreter to be pointed at.
+    """
     directory = pathlib.Path(tempfile.mkdtemp())
     try:
         directory.chmod(0o755)
         for source in (_sandbox._PACKAGED_INIT, _sandbox._PACKAGED_LISTEN):
             shutil.copy(source, directory / source.name)
         monkeypatch.setattr(_sandbox, '_PACKAGED_LISTEN', directory / _sandbox._PACKAGED_LISTEN.name)
-        yield str(directory / _sandbox._PACKAGED_INIT.name)
+        monkeypatch.setattr(_sandbox, '_PACKAGED_INIT', directory / _sandbox._PACKAGED_INIT.name)
+        yield str(_sandbox._PACKAGED_INIT)
     finally:
         shutil.rmtree(directory)
 
@@ -399,6 +407,7 @@ _NO_PTRACE_CONTROLLER = """
 import os, sys, threading
 from postern import Sandbox, SandboxProfile, _sandbox
 from postern.forward import PortForward, Receiver
+_sandbox._PACKAGED_INIT = _sandbox._PACKAGED_INIT.__class__(sys.argv[1])
 _sandbox._PACKAGED_LISTEN = _sandbox._PACKAGED_LISTEN.__class__(sys.argv[2])
 effective = int([l for l in open('/proc/self/status') if l.startswith('CapEff')][0].split()[1], 16)
 assert not effective >> 19 & 1, 'the controller still holds CAP_SYS_PTRACE'
@@ -409,7 +418,7 @@ with Receiver(sys.argv[3]) as receiver:
                 with conn:
                     conn.sendall(b'reached')
     threading.Thread(target=serve, daemon=True).start()
-    profile = SandboxProfile(host_uid=65534, host_gid=65534, init=sys.argv[1])
+    profile = SandboxProfile(host_uid=65534, host_gid=65534)
     probe = 'import socket; print(socket.create_connection(("127.0.0.1", 8080), timeout=10).recv(16).decode())'
     result = Sandbox(profile, forwards=[PortForward(8080, receiver.path)]).run(['python3', '-c', probe], timeout=30)
 print(result.returncode, result.stdout.strip(), result.stderr.strip()[-300:])

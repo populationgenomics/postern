@@ -37,8 +37,8 @@
  *
  * Input is the host's argv and --hold's byte, and nothing else; the guest can
  * reach this process only with signals and with its children's exit statuses,
- * and the socket is closed before the command starts. Built static by
- * `python -m postern.build_init`, so it needs nothing from the guest's rootfs.
+ * and the socket is closed before the command starts. Built static, so it
+ * needs nothing from the guest's rootfs.
  */
 #define _GNU_SOURCE
 #include <errno.h>

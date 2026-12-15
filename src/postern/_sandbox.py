@@ -4,9 +4,9 @@
 hardened profile: an empty network namespace, a surgical read-only view of the
 base system directories plus one writable workspace, `--cap-drop ALL`,
 `--new-session` and a seccomp denylist. Every entrypoint runs under the guest's
-init, PID 1 of its namespace: the static C init the Linux wheel carries (or the
-one ``SandboxProfile.init`` names), which adds the ``RLIMIT_NPROC`` fork-bomb
-backstop and reaps the guest's orphans. The guest's only channels to the outside are
+init, PID 1 of its namespace: the static C init installed with postern, which
+adds the ``RLIMIT_NPROC`` fork-bomb backstop and reaps the guest's orphans. The
+guest's only channels to the outside are
 the `Hatch` sockets the caller binds in and the `postern.forward.PortForward`
 ports it serves from the host.
 
@@ -262,18 +262,6 @@ class SandboxProfile:
         host_gid: The gid those processes have in the host's user namespace when
             ``host_uid`` is applied. ``None`` reuses ``guest_gid``, and ``None``
             for that too keeps the controller's gid.
-        init: Host path to a static guest init built by
-            ``python -m postern.build_init``, PID 1 of every run. ``None``
-            (default) uses the one the Linux wheel carries; a launch raises
-            :class:`IsolationError` when there is none (an editable install
-            before ``python -m postern.build_init --in-place``, or a non-Linux
-            install). :meth:`Sandbox.run` and :meth:`Sandbox.run_bash`
-            need no interpreter in the sandbox; :meth:`Sandbox.run_python` execs
-            ``python`` on the shim as the init's child. It is bound in read-only;
-            being static, it needs nothing from ``rootfs``. It is only ever
-            executed inside the sandbox, never on the host. Must be absolute.
-            :meth:`Sandbox.verify` refuses one built from a different postern
-            version.
     """
 
     workspace: pathlib.Path | None = None
@@ -291,7 +279,6 @@ class SandboxProfile:
     guest_gid: int | None = 65534
     host_uid: int | None = None
     host_gid: int | None = None
-    init: str | os.PathLike[str] | None = None
 
     @classmethod
     def with_venv(cls, venv: str | pathlib.Path, **kwargs: typing.Any) -> SandboxProfile:  # noqa: ANN401 — passthrough
@@ -1031,9 +1018,9 @@ def _check_host_ids(profile: SandboxProfile) -> None:
 def _launcher_path() -> str:
     """The packaged ``postern-launch``.
 
-    Never a configurable path, unlike the init: it runs on the host as the controller,
-    root included, so a path a deployer named would hand that to whoever could
-    replace the file.
+    Never a configurable path: it runs on the host as the controller, root
+    included, so a path a deployer named would hand that to whoever could replace
+    the file.
 
     Raises:
         IsolationError: If this install carries none.
@@ -1149,9 +1136,6 @@ class Sandbox:
             self._hatches = [typing.cast('Hatch', hatch)]
         self._check_hatches()
         self._forwards = _checked_forwards(forwards)
-        # Absolute, so the file bound in as PID 1 cannot depend on the controller's cwd.
-        if self._profile.init is not None and not os.path.isabs(self._profile.init):
-            raise ValueError(f'SandboxProfile.init must be an absolute path, got {os.fspath(self._profile.init)!r}')
         _check_host_ids(self._profile)
         bwrap_credentials(self._profile, os.geteuid())  # for its raise: every launch would raise the same
         if self._profile.workspace is not None:
@@ -1336,13 +1320,14 @@ class Sandbox:
             )
 
     def _init_path(self) -> str:
-        """The host path of the guest init: the profile's, else the wheel's.
+        """The packaged guest init, bound in read-only as PID 1 of every run.
+
+        Never a configurable path: what the init takes in its argv and does with
+        ``--hold`` is postern's own contract with it, which changes with postern.
 
         Raises:
-            IsolationError: If the profile names none and this install carries none.
+            IsolationError: If this install carries none.
         """
-        if self._profile.init is not None:
-            return os.fspath(self._profile.init)
         if not _PACKAGED_INIT.is_file():
             raise IsolationError(
                 f'this postern install carries no guest init ({_PACKAGED_INIT} is missing), as an editable install or '
@@ -1565,11 +1550,8 @@ class Sandbox:
             )
         if self._forwards:
             _verify_listen(timeout)
-        # The init itself, inside the sandbox: it needs nothing from the rootfs (a
-        # rootfs need not carry Python), and the init is never executed on the host,
-        # which runs only postern's own launcher and bwrap. Running a deployer-supplied
-        # binary here, as the controller and with its environment, would hand anything
-        # that could swap that file the controller's privileges.
+        # The init itself, inside the sandbox, where every launch runs it and nowhere
+        # else: it needs nothing from the rootfs (a rootfs need not carry Python).
         result = self.run([_GUEST_INIT, '--version'], timeout=timeout)
         if not result.ok:
             raise IsolationError(f'sandbox failed to launch: {result.stderr.strip() or result.returncode}')
@@ -1577,7 +1559,7 @@ class Sandbox:
         if reported != postern.__version__:
             raise IsolationError(
                 f'guest init {self._init_path()} was built from postern {reported}, not {postern.__version__}; '
-                'rebuild it with `python -m postern.build_init`'
+                'rebuild it with `python -m postern.build_init --in-place`'
             )
 
     def close(self) -> None:

@@ -112,8 +112,9 @@ gates the host opens.
   that it runs, which is how a launch with forwards learns that bwrap has set the
   sandbox up, and starts the work only once the host answers. The Linux wheels carry it, built by
   `setup.py` and stamped with the postern version `verify()` checks it against;
-  `SandboxProfile(init=...)` names one built with `python -m postern.build_init`
-  instead. With neither, a launch raises.
+  an editable install builds it with `python -m postern.build_init --in-place`.
+  Without it a launch raises. Never configurable: its argv contract is postern's
+  own and changes with postern.
 
 - **Launcher** (`postern-launch`, `_launch.c`) — the static program every bwrap
   is started through, with `posix_spawn` rather than `fork`, so no library's

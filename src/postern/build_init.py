@@ -6,18 +6,14 @@ build them into the package, where postern looks for them:
 
     python -m postern.build_init --in-place
 
-The init alone can also go anywhere, for a profile to name:
-
-    python -m postern.build_init /opt/postern-init
-
-then ``SandboxProfile(init='/opt/postern-init')``. The launcher has no such
-option, nor has the port opener: both run on the host as the controller, root
-included, so postern runs only its own.
+There is nowhere else to build them to: postern runs only the copies in its own
+package. The launcher and the port opener run on the host as the controller, root
+included, and the init's argv is postern's own contract with it.
 
 All are static: the init needs nothing from the guest's rootfs, and none needs a
 particular libc on the host.
 
-Usage: ``python -m postern.build_init (--in-place | OUTPUT) [--cc CC]``
+Usage: ``python -m postern.build_init --in-place [--cc CC]``
 (``CC`` defaults to ``$CC``, then ``cc``).
 """
 
@@ -100,22 +96,6 @@ def compile_binaries(directory: str | os.PathLike[str], *, version: str, cc: str
     return target
 
 
-def build(output: str | os.PathLike[str], *, cc: str | None = None) -> pathlib.Path:
-    """Compile the init to ``output``, stamped with the installed postern's version.
-
-    Args:
-        output: Where to write the binary.
-        cc: The C compiler. Defaults to ``$CC``, then ``cc``.
-
-    Returns:
-        The path written.
-
-    Raises:
-        subprocess.CalledProcessError: If the compiler fails.
-    """
-    return compile_binary(INIT_SOURCE, output, version=_installed_version(), cc=cc)
-
-
 def build_in_place(*, cc: str | None = None) -> pathlib.Path:
     """Compile every binary into this package's ``_bin``, where postern looks for them.
 
@@ -143,12 +123,13 @@ def main(argv: list[str] | None = None) -> None:
         prog='python -m postern.build_init',
         description="Build postern's static guest init, bwrap launcher and port opener.",
     )
-    where = parser.add_mutually_exclusive_group(required=True)
-    where.add_argument('output', nargs='?', help='where to write the init alone')
-    where.add_argument('--in-place', action='store_true', help="build every binary into this package's _bin")
+    # Required, though the only mode: the command writes into the installed package, and should say so.
+    parser.add_argument(
+        '--in-place', action='store_true', required=True, help="build every binary into this package's _bin"
+    )
     parser.add_argument('--cc', help='the C compiler (default: $CC, then cc)')
     args = parser.parse_args(argv)
-    print(build_in_place(cc=args.cc) if args.in_place else build(args.output, cc=args.cc))
+    print(build_in_place(cc=args.cc))
 
 
 if __name__ == '__main__':
