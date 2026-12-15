@@ -56,9 +56,10 @@ handler starts.
             threading.Thread(target=serve, args=(handoff,)).start()
 
     def serve(handoff):
-        with handoff:
-            while (conn := handoff.accept()) is not None:   # None once the launch ends
-                ...                                         # an ordinary TCP connection
+        with handoff.connections() as conns:      # closes the handoff on leaving
+            for conn in conns:                    # ends once the launch does
+                with conn:
+                    ...                           # an ordinary TCP connection
 
     # The controller:
     sandbox = Sandbox(profile, hatch=TcpSocketHatch(8080, to_service('/run/files/control.sock')))
@@ -69,9 +70,10 @@ connection, which it does when the run is closed. A guest's namespace going away
 does not close a socket in it, so without that signal a service would hold every
 launch's listener for good.
 
-`Handoff.accept` is for a thread per launch: it polls the listener and the
-control connection, and accepts from the listener once a connection waits there.
-An event loop uses neither: it registers `Handoff.listener` with its loop to
+`Handoff.connections` is for a thread per launch. Each connection it yields is
+one `Handoff.accept` returned, which polls the listener and the control
+connection, and accepts from the listener once a connection waits there. An
+event loop uses neither: it registers `Handoff.listener` with its loop to
 accept connections, and `Handoff.control` to learn the launch has ended (postern
 closed it), then closes the handoff.
 
@@ -124,7 +126,7 @@ import subprocess
 import threading
 import time
 import typing
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Iterator, Sequence
 
 from postern import _log, _process, _stdio, _threads
 
@@ -162,9 +164,10 @@ class HandoffError(Exception):
 class Handoff:
     """One launch's listener for one socket hatch, as its handler receives it.
 
-    Use it as a context manager, or call :meth:`close`: it holds the listener and
-    the launch's control connection. postern closes the one it gives a handler
-    when the launch ends; a service owns the one its `Receiver` returns.
+    Use it or :meth:`connections` as a context manager, or call :meth:`close`: it
+    holds the listener and the launch's control connection. postern closes the
+    one it gives a handler when the launch ends; a service owns the one its
+    `Receiver` returns.
 
     Attributes:
         name: A Unix socket hatch's name. None for a TCP socket hatch.
@@ -240,6 +243,18 @@ class Handoff:
                 release = self._closing and not self._waiting
             if release:
                 self._release()
+
+    @contextlib.contextmanager
+    def connections(self) -> Generator[Iterator[socket.socket], None, None]:
+        """The guest's connections in turn, for a handler with a thread per launch; closes the handoff on leaving.
+
+        Yields:
+            An iterator of :meth:`accept`'s connections, each blocking and the
+            caller's to close. It ends once the launch has ended or the handoff
+            was closed, and raises what :meth:`accept` raises.
+        """
+        with self:
+            yield iter(self.accept, None)
 
     def _wait(self) -> socket.socket | None:
         poller = select.poll()

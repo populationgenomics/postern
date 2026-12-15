@@ -294,6 +294,43 @@ def test_closing_a_handoff_ends_an_accept_waiting_on_it(tmp_path: pathlib.Path):
         assert result == [None]
 
 
+def test_connections_yields_each_connection_until_the_launch_ends_and_then_closes_the_handoff(tmp_path: pathlib.Path):
+    served: list[bytes] = []
+
+    def serve(handoff: Handoff) -> None:
+        with handoff.connections() as conns:
+            for conn in conns:
+                with conn:
+                    served.append(conn.recv(1))
+                    conn.sendall(b'.')
+
+    with Receiver(tmp_path / 'h.sock') as receiver:
+        listener = socket.create_server(('127.0.0.1', 0))
+        port = listener.getsockname()[1]
+        with _launch(receiver, listener):
+            handoff = receiver.receive()
+            serving = threading.Thread(target=serve, args=(handoff,))
+            serving.start()
+            for byte in (b'a', b'b'):
+                with socket.create_connection(('127.0.0.1', port), timeout=5) as client:
+                    client.sendall(byte)
+                    assert client.recv(1) == b'.'
+            assert serving.is_alive(), 'the launch has not ended'
+        serving.join(5)
+        assert not serving.is_alive()
+        assert served == [b'a', b'b']
+        assert handoff.listener.fileno() == -1
+
+
+def test_leaving_connections_on_an_exception_closes_the_handoff(tmp_path: pathlib.Path):
+    with Receiver(tmp_path / 'h.sock') as receiver, _launch(receiver, socket.create_server(('127.0.0.1', 0))):
+        handoff = receiver.receive()
+        with pytest.raises(RuntimeError, match='serving failed'), handoff.connections() as conns:
+            raise RuntimeError('serving failed')
+        assert handoff.listener.fileno() == -1
+        assert list(conns) == []
+
+
 async def _serve_in_a_loop(
     handoff: Handoff, handle: Callable[[asyncio.StreamReader, asyncio.StreamWriter], Awaitable[None]]
 ) -> None:

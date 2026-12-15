@@ -271,8 +271,8 @@ def test_a_unix_socket_hatch_is_served_by_a_service_in_another_thread_of_control
                 continue
             except OSError:
                 return  # the receiver was closed
-            with handoff:
-                while (connection := handoff.accept()) is not None:
+            with handoff.connections() as connections:
+                for connection in connections:
                     with connection:
                         received = b''
                         while chunk := connection.recv(65536):
