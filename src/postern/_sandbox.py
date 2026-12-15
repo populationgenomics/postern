@@ -180,7 +180,7 @@ class IsolationError(RuntimeError):
     guest init or launcher, whose launcher fails before bwrap runs, or on a glibc
     whose ``posix_spawn`` forks; by a launch that could not hold the guest's
     init by pidfd, without which a stop could not be sure of reaching it; and by a
-    launch whose workspace or hatch socket would bind a cgroupfs in writable.
+    launch whose workspace would bind a cgroupfs in writable.
     """
 
 
@@ -1188,7 +1188,9 @@ class Sandbox:
         env: dict[str, str] = {}
         for hatch in self._hatches:
             guest_path, env_var = _hatch_paths(hatch)
-            binds += ['--bind', hatch.socket_path, guest_path]
+            # Read-only: connect() writes nothing to the mount, and a guest whose kernel uid
+            # owns the socket could otherwise chmod or chown it.
+            binds += ['--ro-bind', hatch.socket_path, guest_path]
             env[env_var] = guest_path
         if any(_wants_connector(h) for h in self._hatches):
             binds += ['--ro-bind', _CONNECT_SRC, GUEST_CONNECT]
@@ -1292,32 +1294,32 @@ class Sandbox:
             raise
 
     def _refuse_writable_cgroupfs(self) -> None:
-        """Raise if the workspace or a hatch socket, the writable binds, would bind a cgroupfs in.
+        """Raise if the workspace, the guest's one writable bind, would bind a cgroupfs in.
 
         A cgroup namespace confines only where a process may be migrated. Every
         other cgroupfs write is gated by file ownership alone, which a guest whose
         kernel uid is root has over a root-owned hierarchy.
 
         Raises:
-            IsolationError: For such a bind, or if the mount table cannot be read
-                or a bind's source cannot be resolved.
+            IsolationError: For such a workspace, or if the mount table cannot be
+                read or the workspace cannot be resolved.
         """
         try:
             mounts = _mount_table(pathlib.Path(_MOUNTINFO).read_text(encoding='utf-8', errors='surrogateescape'))
         except (OSError, ValueError) as exc:
-            raise IsolationError(f'cannot read {_MOUNTINFO} to check the writable binds: {exc}') from exc
-        for source in (self._workspace, *(hatch.socket_path for hatch in self._hatches)):
-            try:
-                # strict: without it realpath returns what it could not resolve as written.
-                resolved = os.path.realpath(source, strict=True)
-            except OSError as exc:
-                raise IsolationError(f'cannot resolve {os.fspath(source)!r} to check it as a writable bind') from exc
-            point = _cgroupfs_bound_with(resolved, mounts)
-            if point is not None:
-                raise IsolationError(
-                    f'{os.fspath(source)!r} would bind the cgroupfs at {point!r} into the guest writable; '
-                    'a writable bind must not be on a cgroupfs or have one mounted beneath it'
-                )
+            raise IsolationError(f'cannot read {_MOUNTINFO} to check the workspace: {exc}') from exc
+        workspace = os.fspath(self._workspace)
+        try:
+            # strict: without it realpath returns what it could not resolve as written.
+            resolved = os.path.realpath(workspace, strict=True)
+        except OSError as exc:
+            raise IsolationError(f'cannot resolve the workspace {workspace!r} to check it') from exc
+        point = _cgroupfs_bound_with(resolved, mounts)
+        if point is not None:
+            raise IsolationError(
+                f'the workspace {workspace!r} would bind the cgroupfs at {point!r} into the guest writable; '
+                'it must not be on a cgroupfs or have one mounted beneath it'
+            )
 
     def _init_path(self) -> str:
         """The host path of the guest init: the profile's, else the wheel's.
