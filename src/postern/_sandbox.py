@@ -230,8 +230,9 @@ class SandboxProfile:
             :meth:`Sandbox.run_python`). ``None`` leaves it unlimited. It bounds one process, not the
             guest's total memory; a cgroup ``memory.max`` at the deploy layer is
             the real bound.
-        guest_uid: uid the guest runs as (``--uid``). Defaults to ``65534``
-            (nobody), so the guest holds no capabilities inside its user namespace
+        guest_uid: The uid the guest's processes have in the sandbox's user
+            namespace (``--uid``); ``host_uid`` is theirs in the host's. Defaults
+            to ``65534`` (nobody), so the guest holds no capabilities inside it
             and a root controller still drops to a non-root real uid if the user
             namespace fails to materialise. A caller-owned ``workspace`` is
             chmod'd sticky world-writable (``0o1777``) at launch so the non-root
@@ -239,21 +240,25 @@ class SandboxProfile:
             does not own. ``None`` runs the guest as uid 0 inside the userns.
         guest_gid: gid the guest runs as (``--gid``). Defaults to ``65534``.
             ``None`` leaves the gid unset.
-        host_uid: The *real* uid bwrap itself runs as when the controller started as
-            root. bwrap maps the guest's ``--uid`` onto its own real uid, so a root
-            bwrap gives the guest kernel uid 0, which owns root's files by DAC;
-            setting this makes the guest's kernel uid own none of them. Any uid
-            works as root, with no ``newuidmap``/``/etc/subuid``; a dedicated uid
-            that owns no host file is the tightest mapping. ``None`` (default) does
-            not drop, because dropping requires the deploy to make every bind
-            source — the workspace *and its parents*, the hatch socket's dir, the
-            rootfs, and the files postern binds from its own install (the packaged
-            init, ``run_python``'s shim, a stream hatch's connector), which a
-            ``0700`` home directory above a virtualenv would hide — reachable by
-            ``host_uid``. Ignored when already non-root, but must still be 1 to
-            4294967294, as the gid it pairs with must be 0 to 4294967294.
-        host_gid: the real gid bwrap runs as, paired with ``host_uid``. ``None``
-            reuses ``guest_gid``, and ``None`` for that too keeps root's gid.
+        host_uid: The uid the guest's processes have in the host's user namespace,
+            as ``guest_uid`` is the one they have in the sandbox's. bwrap maps
+            ``guest_uid`` onto its own real uid, so this is also the uid bwrap runs
+            as. ``None`` (default) is the controller's own: a root controller's
+            guest then has kernel uid 0, which owns root's files by DAC. Setting it
+            makes a root controller drop bwrap to that uid, so the guest's kernel
+            uid owns none of them. Any uid works as root, with no
+            ``newuidmap``/``/etc/subuid``; a dedicated uid that owns no host file
+            is the tightest mapping. It is not the default because the deploy must
+            then make every bind source — the workspace *and its parents*, the
+            hatch socket's dir, the rootfs, and the files postern binds from its
+            own install (the packaged init, ``run_python``'s shim, a stream
+            hatch's connector), which a ``0700`` home directory above a virtualenv
+            would hide — reachable by ``host_uid``. A controller that is not root
+            cannot drop and ignores it, but it must still be 1 to 4294967294, as
+            the gid it pairs with must be 0 to 4294967294.
+        host_gid: The gid those processes have in the host's user namespace when
+            ``host_uid`` is applied. ``None`` reuses ``guest_gid``, and ``None``
+            for that too keeps the controller's gid.
         init: Host path to a static guest init built by
             ``python -m postern.build_init``, PID 1 of every run. ``None``
             (default) uses the one the Linux wheel carries; a launch raises

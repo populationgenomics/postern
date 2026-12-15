@@ -22,6 +22,14 @@ gates the host opens.
   *host* is the side of the wall it is on, the namespaces outside the sandbox,
   which holds other processes too: a **PortForward**'s handler is one.
 
+- **Guest uid, host uid** — the two uids every guest process has. `guest_uid` is
+  the one inside the sandbox's user namespace, which the guest sees (`65534` by
+  default). `host_uid` is the one in the host's, which the kernel checks against
+  a host file's owner. bwrap maps the first onto its own real uid, so the host
+  uid is the uid bwrap runs as: the controller's own, unless a root controller
+  sets `SandboxProfile(host_uid=...)` and the **launcher** drops bwrap to it.
+  `host_gid` is the gid such a drop gives.
+
 - **Sandbox** — the sealed wall. One bubblewrap-launched process with the
   hardened profile: empty network namespace (no egress), surgical read-only
   filesystem, `--cap-drop ALL`, `--new-session` and a seccomp denylist. Runs a
