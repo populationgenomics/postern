@@ -36,10 +36,11 @@ class _FakeHatch:
         yield self
 
 
-def _a_cgroupfs():
+@pytest.fixture
+def cgroupfs():
     """The mount point of a cgroupfs on this host; skips the test when there is none."""
-    mounts = _mount_table(pathlib.Path('/proc/self/mountinfo').read_text())
-    points = [point for point, fstype in mounts if fstype in ('cgroup', 'cgroup2')]
+    mounts = _mount_table(pathlib.Path(_sandbox._MOUNTINFO).read_text())
+    points = [point for point, fstype in mounts if fstype in _sandbox._CGROUP_FSTYPES]
     if not points:
         pytest.skip('no cgroupfs mounted here')
     return pathlib.Path(points[0])
@@ -90,30 +91,18 @@ def test_cgroupfs_bound_with(source, carried):
 
 
 @needs_bwrap
-def test_a_workspace_on_a_cgroupfs_is_refused():
-    sandbox = Sandbox(SandboxProfile(workspace=_a_cgroupfs()))
-    with pytest.raises(IsolationError, match='cgroupfs'):
-        sandbox.run(['true'])
-
-
-@needs_bwrap
-def test_a_workspace_with_a_cgroupfs_beneath_it_is_refused():
-    sandbox = Sandbox(SandboxProfile(workspace=_a_cgroupfs().parent))
-    with pytest.raises(IsolationError, match='cgroupfs'):
-        sandbox.run(['true'])
-
-
-@needs_bwrap
-def test_a_hatch_socket_on_a_cgroupfs_is_refused():
-    sandbox = Sandbox(hatch=_FakeHatch(str(_a_cgroupfs() / 'cgroup.procs')))
-    with pytest.raises(IsolationError, match='cgroupfs'):
-        sandbox.run(['true'])
-
-
-@needs_bwrap
-def test_the_refusal_does_not_depend_on_the_cgroup_namespace():
-    sandbox = Sandbox(SandboxProfile(workspace=_a_cgroupfs(), cgroup_namespace=False))
-    with pytest.raises(IsolationError, match='cgroupfs'):
+@pytest.mark.parametrize(
+    'sandbox_on',
+    [
+        lambda cgroupfs: Sandbox(SandboxProfile(workspace=cgroupfs)),
+        lambda cgroupfs: Sandbox(SandboxProfile(workspace=cgroupfs.parent)),
+        lambda cgroupfs: Sandbox(hatch=_FakeHatch(str(cgroupfs / 'cgroup.procs'))),
+        lambda cgroupfs: Sandbox(SandboxProfile(workspace=cgroupfs, cgroup_namespace=False)),
+    ],
+    ids=['workspace-on-it', 'workspace-above-it', 'hatch-socket-on-it', 'whatever-the-cgroup-namespace'],
+)
+def test_a_writable_bind_that_carries_a_cgroupfs_is_refused(cgroupfs, sandbox_on):
+    with sandbox_on(cgroupfs) as sandbox, pytest.raises(IsolationError, match='cgroupfs'):
         sandbox.run(['true'])
 
 
@@ -140,8 +129,8 @@ def test_an_unreadable_mount_table_fails_the_launch(monkeypatch, tmp_path, conte
 
 
 @needs_bwrap
-def test_a_workspace_that_is_a_symlink_onto_a_cgroupfs_is_refused(tmp_path):
+def test_a_workspace_that_is_a_symlink_onto_a_cgroupfs_is_refused(cgroupfs, tmp_path):
     link = tmp_path / 'workspace'
-    link.symlink_to(_a_cgroupfs())
+    link.symlink_to(cgroupfs)
     with Sandbox(SandboxProfile(workspace=link)) as sandbox, pytest.raises(IsolationError, match='cgroupfs'):
         sandbox.run(['true'])
