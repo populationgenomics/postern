@@ -48,7 +48,8 @@ gates the host opens.
   host process the caller runs. Per launch postern opens the port inside the
   guest's network namespace from the host (the **port opener**, `postern-listen`,
   `_listen.c`) and hands the listening socket to the handler over its **control
-  socket** (`Receiver`). The handler accepts on it directly, so no byte passes
+  socket** (`Receiver`), once bwrap has set the sandbox up: a launch it cannot set
+  up hands over nothing. The handler accepts on it directly, so no byte passes
   through postern or the guest; the launch's end reaches the handler as its control
   connection closing (`Handoff`). A launch can carry a **launch token**, which
   the caller chooses and every handler receives with that launch's listener: a
@@ -91,7 +92,9 @@ gates the host opens.
   work, and the init reaps the namespace, forwards signals and propagates the
   work's exit status. It is the **C init** (`_init.c`), a static program: no
   interpreter needed, signals forwarded to the whole process group, contract in its
-  argv (`--nproc`, `--as`, `-- argv...`). The Linux wheels carry it, built by
+  argv (`--nproc`, `--as`, `--hold`, `-- argv...`). With `--hold` it tells the host
+  that it runs, which is how a launch with forwards learns that bwrap has set the
+  sandbox up, and starts the work only once the host answers. The Linux wheels carry it, built by
   `setup.py` and stamped with the postern version `verify()` checks it against;
   `SandboxProfile(init=...)` names one built with `python -m postern.build_init`
   instead. With neither, a launch raises.

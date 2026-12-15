@@ -21,7 +21,7 @@ from collections.abc import Callable, Iterator
 
 import pytest
 
-from postern import Sandbox, SandboxProfile, _sandbox, available
+from postern import IsolationError, Sandbox, SandboxProfile, _sandbox, available
 from postern.forward import Handoff, HandoffError, PortForward, Receiver
 
 pytestmark = pytest.mark.skipif(not available(), reason='requires Linux + bubblewrap')
@@ -233,8 +233,8 @@ def test_the_guest_inherits_no_launch_descriptors(echo):
         ['python3', '-c', listing], timeout=30
     )
     assert result.ok, result.stderr
-    extra = set(result.stdout.split()) - {'0', '1', '2'}
-    assert len(extra) <= 1, result.stdout  # the listing's own descriptor on /proc/self/fd
+    # 3 is the listing's own descriptor on /proc/self/fd, the lowest free one.
+    assert result.stdout.split() == ['0', '1', '2', '3']
 
 
 def test_the_guest_still_has_no_route_out(echo):
@@ -276,6 +276,83 @@ def test_a_guest_that_dies_in_setup_reports_bwraps_error(echo):
     result = Sandbox(profile, forwards=[PortForward(8080, handler.receiver.path)]).run(['true'], timeout=30)
     assert not result.ok
     assert 'nonexistent-bind-source' in result.stderr
+
+
+def _with_a_missing_bind_source(tmp_path: pathlib.Path) -> SandboxProfile:
+    return SandboxProfile(required_ro_binds=[(str(tmp_path / 'missing'), '/x')])
+
+
+def _with_a_bind_target_that_cannot_be_made(tmp_path: pathlib.Path) -> SandboxProfile:
+    # /usr is bound read-only, so bwrap cannot make a mount point under it. bwrap
+    # makes its binds in order, so this fails after every bind before it was made.
+    return SandboxProfile(required_ro_binds=[(str(tmp_path), '/usr/postern-no-such-mount-point')])
+
+
+def _with_an_init_that_cannot_be_executed(tmp_path: pathlib.Path) -> SandboxProfile:
+    init = tmp_path / 'init'
+    init.write_bytes(b'')
+    init.chmod(0o644)
+    return SandboxProfile(init=str(init))
+
+
+@pytest.mark.parametrize(
+    'profile',
+    [_with_a_missing_bind_source, _with_a_bind_target_that_cannot_be_made, _with_an_init_that_cannot_be_executed],
+)
+def test_a_launch_that_bwrap_cannot_set_up_hands_its_handler_nothing(echo, tmp_path, profile):
+    handler = echo('files')
+    forwards = [PortForward(8080, handler.receiver.path)]
+    with Sandbox(profile(tmp_path), forwards=forwards) as broken:
+        result = broken.run(['true'], timeout=30, launch_token=b'cannot-set-up')
+    assert not result.ok
+    assert result.stderr.startswith('bwrap: '), result.stderr
+    # The handler takes handoffs in the order they were sent, so one from the broken launch would come first.
+    with Sandbox(SandboxProfile(), forwards=forwards) as sandbox:
+        assert sandbox.run(['true'], timeout=30, launch_token=b'set-up').ok
+    _wait_for(lambda: [handoff.token for handoff in handler.handoffs][-1:] == [b'set-up'])
+    assert [handoff.token for handoff in handler.handoffs] == [b'set-up']
+
+
+def test_a_launch_whose_init_never_says_that_it_runs_raises(tmp_path, monkeypatch):
+    init = tmp_path / 'init'
+    init.write_text('#!/bin/sh\nexec sleep 60\n')
+    init.chmod(0o755)
+    monkeypatch.setattr(_sandbox, '_INFO_TIMEOUT_S', 1.0)
+    with (
+        Sandbox(SandboxProfile(init=str(init)), forwards=[PortForward(8080, tmp_path / 'handler.sock')]) as sandbox,
+        pytest.raises(IsolationError, match=r'did not start the guest init within 1\.0s'),
+    ):
+        sandbox.start(['true'])
+
+
+def test_an_init_that_ends_without_saying_that_it_runs_hands_its_handler_nothing(echo, tmp_path):
+    # What an init built before --hold existed does with the flag.
+    init = tmp_path / 'init'
+    init.write_text('#!/bin/sh\necho "usage: postern-init" >&2\nexit 2\n')
+    init.chmod(0o755)
+    handler = echo('files')
+    forwards = [PortForward(8080, handler.receiver.path)]
+    with Sandbox(SandboxProfile(init=str(init)), forwards=forwards) as stale:
+        result = stale.run(['true'], timeout=30, launch_token=b'stale-init')
+    assert result.returncode == 2
+    assert result.stderr == 'usage: postern-init\n'
+    # The handler takes handoffs in the order they were sent, so one from the stale launch would come first.
+    with Sandbox(SandboxProfile(), forwards=forwards) as sandbox:
+        assert sandbox.run(['true'], timeout=30, launch_token=b'set-up').ok
+    _wait_for(lambda: [handoff.token for handoff in handler.handoffs][-1:] == [b'set-up'])
+    assert [handoff.token for handoff in handler.handoffs] == [b'set-up']
+
+
+def test_a_launch_that_cannot_make_its_hold_leaves_no_descriptor_open(tmp_path, monkeypatch):
+    def out_of_descriptors(*_args: object, **_kwargs: object) -> None:
+        raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
+
+    with Sandbox(SandboxProfile(), forwards=[PortForward(8080, tmp_path / 'handler.sock')]) as sandbox:
+        monkeypatch.setattr(_sandbox.socket, 'socketpair', out_of_descriptors)
+        before = sorted(os.listdir('/proc/self/fd'))
+        with pytest.raises(OSError, match='Too many open files'):
+            sandbox.start(['true'])
+        assert sorted(os.listdir('/proc/self/fd')) == before
 
 
 def test_a_guest_port_in_use_by_another_forward_is_refused_up_front(tmp_path):

@@ -24,16 +24,25 @@
  * It never touches the command's stdio: the child inherits the descriptors bwrap
  * was given, so output streams to the host with nothing buffering it here.
  *
+ * With --hold FD, a socket the host passed through bwrap, it writes one byte
+ * there before it starts the command and waits for one back. bwrap execs this
+ * program as its last step, so the byte tells the host that the sandbox is set
+ * up; bwrap itself reports the guest's pid before it sets anything up, and
+ * nothing after. The host answers once the command may run. If it closes the
+ * socket instead, this exits and the command never runs.
+ *
  * Usage:
  *   postern-init --version
- *   postern-init [--nproc N] [--as BYTES] -- argv...
+ *   postern-init [--nproc N] [--as BYTES] [--hold FD] -- argv...
  *
- * Input is the host's argv and nothing else; the guest can reach this process
- * only with signals and with its children's exit statuses. Built static by
+ * Input is the host's argv and --hold's byte, and nothing else; the guest can
+ * reach this process only with signals and with its children's exit statuses,
+ * and the socket is closed before the command starts. Built static by
  * `python -m postern.build_init`, so it needs nothing from the guest's rootfs.
  */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -56,12 +65,12 @@
 
 static void usage(void) {
     fputs("usage: postern-init --version\n"
-          "       postern-init [--nproc N] [--as BYTES] -- argv...\n",
+          "       postern-init [--nproc N] [--as BYTES] [--hold FD] -- argv...\n",
           stderr);
     exit(EXIT_USAGE);
 }
 
-static rlim_t parse_limit(const char *flag, const char *text) {
+static unsigned long long parse_number(const char *flag, const char *text) {
     char *end = NULL;
     errno = 0;
     unsigned long long value = strtoull(text, &end, 10);
@@ -69,7 +78,22 @@ static rlim_t parse_limit(const char *flag, const char *text) {
         fprintf(stderr, "postern-init: %s wants a non-negative integer, got '%s'\n", flag, text);
         exit(EXIT_USAGE);
     }
-    return (rlim_t)value;
+    return value;
+}
+
+/* Tell the host that the sandbox is set up, and return once it lets the command run. */
+static void hold(int fd) {
+    char byte = 0;
+    ssize_t count = write(fd, &byte, 1);
+    if (count == 1) {
+        count = read(fd, &byte, 1);
+    }
+    if (count != 1) {
+        fprintf(stderr, "postern-init: --hold %d: %s\n", fd,
+                count < 0 ? strerror(errno) : "the host closed it without letting the command run");
+        exit(1);
+    }
+    close(fd);
 }
 
 /* In the child: limits, a clean signal state, then the command. Never returns. */
@@ -121,15 +145,22 @@ static int status_of(int status) {
 
 int main(int argc, char **argv) {
     rlim_t nproc = 0, as_bytes = 0;
+    int hold_fd = -1;
     int i = 1;
     for (; i < argc; i++) {
         if (strcmp(argv[i], "--version") == 0) {
             puts(POSTERN_VERSION);
             return 0;
         } else if (strcmp(argv[i], "--nproc") == 0 && i + 1 < argc) {
-            nproc = parse_limit("--nproc", argv[++i]);
+            nproc = (rlim_t)parse_number("--nproc", argv[++i]);
         } else if (strcmp(argv[i], "--as") == 0 && i + 1 < argc) {
-            as_bytes = parse_limit("--as", argv[++i]);
+            as_bytes = (rlim_t)parse_number("--as", argv[++i]);
+        } else if (strcmp(argv[i], "--hold") == 0 && i + 1 < argc) {
+            unsigned long long fd = parse_number("--hold", argv[++i]);
+            if (fd < 3 || fd > INT_MAX) {
+                usage();
+            }
+            hold_fd = (int)fd;
         } else if (strcmp(argv[i], "--") == 0) {
             i++;
             break;
@@ -142,10 +173,6 @@ int main(int argc, char **argv) {
     }
     char **command = &argv[i];
 
-    /* Best-effort: --clearenv already keeps the worker's environment out, so a
-     * failure here costs a layer of defence rather than a secret. */
-    prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
-
     /* Block everything and take signals synchronously below: no async handlers,
      * and nothing arrives between the fork and the wait loop unaccounted for. A
      * SIGTERM sent before this line is already pending: the host launches this
@@ -153,6 +180,16 @@ int main(int argc, char **argv) {
     sigset_t all;
     sigfillset(&all);
     sigprocmask(SIG_BLOCK, &all, NULL);
+
+    /* Before the init turns non-dumpable: meanwhile the host's port opener opens
+     * /proc/<this pid>/ns/net, which is ptrace-gated. */
+    if (hold_fd >= 0) {
+        hold(hold_fd);
+    }
+
+    /* Best-effort: --clearenv already keeps the worker's environment out, so a
+     * failure here costs a layer of defence rather than a secret. */
+    prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
 
     pid_t child = fork();
     if (child < 0) {
