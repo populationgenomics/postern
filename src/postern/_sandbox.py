@@ -274,10 +274,12 @@ class SandboxProfile:
             is the tightest mapping. It is not the default because the deploy must
             then make every bind source — the workspace *and its parents*, the
             hatch socket's dir, the rootfs, and the files postern binds from its
-            own install (the packaged init, ``run_python``'s shim, a stream
+            own install (the packaged init, ``run_python``'s shim, a Unix socket
             hatch's connector), which a ``0700`` home directory above a virtualenv
-            would hide — reachable by ``host_uid``. Only a root controller can
-            drop: under any other, building a :class:`Sandbox` from the profile
+            would hide — reachable by ``host_uid``. Setting it always asks for
+            the drop, which sets the gid and clears the supplementary groups as
+            well, and only a root controller can do that: under any other, its
+            own uid included, building a :class:`Sandbox` from the profile
             raises :class:`IsolationError`. It must be 1 to 4294967294, and the
             gid it pairs with 0 to 4294967294.
         host_gid: The gid those processes have in the host's user namespace when
@@ -774,10 +776,11 @@ def _spawn(
     Raises:
         IsolationError: If the init cannot be held by a pidfd, and so could not be
             reliably stopped; this install carries no launcher, or it cannot be
-            started or reports its own failure; glibc's ``posix_spawn`` forks; or,
-            with ``forwards``, bwrap neither starts the init nor fails in time.
+            started or reports its own failure; glibc's ``posix_spawn`` forks; the
+            profile sets ``host_uid`` and this process is not root; or, with
+            ``forwards``, bwrap neither starts the init nor fails in time.
         ChildProcessError: If something else in this process reaped bwrap.
-        ConnectionError: If a forward's handler cannot be reached.
+        ConnectionError: If a TCP socket hatch's handler cannot be reached.
         OSError: If the info pipe or, with ``forwards``, the hold socket cannot be made.
         RuntimeError: If ``cmd[0]`` is not on the launch's ``PATH``.
     """
@@ -856,7 +859,7 @@ def _forward_ports(
     profile: SandboxProfile,
     resources: contextlib.ExitStack,
 ) -> bool:
-    """Open each forward's port in the guest's network namespace and hand its listener, with ``token``, to the handler.
+    """Open each TCP socket hatch's port in the guest's network namespace and hand its listener to the handler.
 
     Returns:
         False if the init has exited, as one killed from outside while it waits
@@ -1425,7 +1428,7 @@ class Sandbox:
             code: ``POSTERN_CODE`` when ``work_argv`` runs the shim
                 (:meth:`run_python`); ``None`` for an arbitrary program, which reads
                 its own input.
-            launch_token: What each forward's handler receives with this launch's
+            launch_token: What each TCP socket hatch's handler receives with this launch's
                 listener (`handlers.Handoff.token`), and what each hatch served
                 per launch is served with.
 
@@ -1606,7 +1609,7 @@ class Sandbox:
             IsolationError: If ``seccomp`` is disabled in the profile, there is no
                 guest init or launcher, the trivial launch fails, or the init, the
                 launcher or the port opener was built from another postern version.
-            ConnectionError: If a forward's handler cannot be reached.
+            ConnectionError: If a TCP socket hatch's handler cannot be reached.
             ChildProcessError: If something else in this process reaped a
                 launch's child.
         """

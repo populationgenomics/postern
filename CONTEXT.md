@@ -13,7 +13,7 @@ gates the host opens.
 
 - **Guest** — the untrusted, host-supplied Python code run inside the sandbox.
   It is the thing the wall exists to contain. It sees only `/workspace`, a
-  read-only base system, its hatches and its forwarded ports; nothing of the host.
+  read-only base system and its hatches; nothing of the host.
 
 - **Controller** — the process that embeds postern: it builds each **Sandbox**
   and launches the guest. Trusted, and the holder of what the guest must not
@@ -28,8 +28,10 @@ gates the host opens.
   a host file's owner. bwrap maps the first onto its own real uid, so the host
   uid is the uid bwrap runs as: the controller's own, unless a root controller
   sets `SandboxProfile(host_uid=...)` and the **launcher** drops bwrap to it.
-  `host_gid` is the gid such a drop gives. Only root can drop: a profile that
-  sets `host_uid` raises under any other controller.
+  `host_gid` is the gid such a drop gives. Setting `host_uid` always asks for the
+  drop, which also sets the gid and clears the supplementary groups, and only
+  root can do that: a profile that sets it raises under any other controller,
+  one whose own uid it names included.
 
 - **Sandbox** — the sealed wall. One bubblewrap-launched process with the
   hardened profile: empty network namespace (no egress), surgical read-only

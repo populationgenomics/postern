@@ -64,7 +64,7 @@ def origin_repo(tmp_path):
     return repo
 
 
-def test_guest_python_reaches_a_named_stream_hatch():
+def test_guest_python_reaches_a_named_unix_socket_hatch():
     hatch = UnixSocketHatch(splice_subprocess(['cat']), name='echo')
     result = Sandbox(SandboxProfile(), hatch=hatch).run_python(_GUEST)
     hatch.close()
@@ -72,7 +72,7 @@ def test_guest_python_reaches_a_named_stream_hatch():
     assert 'STREAM ping from the guest' in result.stdout
 
 
-def test_guest_has_no_network_but_still_reaches_the_stream_hatch():
+def test_guest_has_no_network_but_still_reaches_the_unix_socket_hatch():
     hatch = UnixSocketHatch(splice_subprocess(['cat']), name='echo')
     code = (
         'import socket\n'
