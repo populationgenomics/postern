@@ -62,8 +62,8 @@ except OSError as e:
 def main() -> int:
     hatch = GrpcHatch(allowlist={'/greeter.Greeter/SayHello'})
     hatch.add_servicer(greeter_pb2_grpc.add_GreeterServicer_to_server, Greeter())
-    sandbox = Sandbox(SandboxProfile.with_venv(pathlib.Path(sys.prefix)), hatch=hatch)
-    result = sandbox.run_python(_GUEST, timeout=120)
+    with Sandbox(SandboxProfile.with_venv(pathlib.Path(sys.prefix)), hatch=hatch) as sandbox:
+        result = sandbox.run_python(_GUEST, timeout=120)
     print('--- guest stdout ---')
     print(result.stdout)
     print('--- guest stderr ---')

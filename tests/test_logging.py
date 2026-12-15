@@ -378,10 +378,9 @@ class _Counted:
 
 
 def _connect(hatch):
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.settimeout(5)
-    sock.connect(hatch.socket_path)
-    sock.close()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(5)
+        sock.connect(hatch.socket_path)
 
 
 def _wait_for(predicate, what, timeout=10.0):

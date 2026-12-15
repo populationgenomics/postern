@@ -1,4 +1,4 @@
-"""Unix socket hatch regressions, grouped by cause rather than by symptom."""
+"""Unix socket hatch regressions, grouped by cause: teardown, lifecycle, names, the connector, disposition."""
 
 from __future__ import annotations
 
@@ -49,9 +49,14 @@ def _is_zombie(pid: int) -> bool:
 
 
 def _dial(socket_path: str, timeout: float = 20.0) -> socket.socket:
+    """A connection to the hatch at ``socket_path``, as its guest makes one; the caller closes it."""
     conn = socket.socket(socket.AF_UNIX)
-    conn.settimeout(timeout)
-    conn.connect(socket_path)
+    try:
+        conn.settimeout(timeout)
+        conn.connect(socket_path)
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
@@ -68,26 +73,23 @@ def test_response_survives_a_command_that_closes_stdin_first(serve, tmp_path: pa
     big.write_bytes(b'A' * (4 * _MIB))
     argv = ['sh', '-c', f'exec 0</dev/null; exec cat {big}']
     hatch = serve(to_stdio(argv, grace=2.0), name='t')
-    conn = _dial(hatch.socket_path)
     stop = threading.Event()
-
-    def flood() -> None:
-        buf = b'x' * 65536
-        while not stop.is_set():
-            try:
-                conn.sendall(buf)
-            except OSError:
-                return
-
-    threading.Thread(target=flood, daemon=True).start()
     got = 0
-    try:
-        while chunk := conn.recv(65536):
-            got += len(chunk)
-    except OSError:
-        pass
-    stop.set()
-    conn.close()
+    with _dial(hatch.socket_path) as conn:
+
+        def flood() -> None:
+            buf = b'x' * 65536
+            while not stop.is_set():
+                try:
+                    conn.sendall(buf)
+                except OSError:
+                    return
+
+        threading.Thread(target=flood, daemon=True).start()
+        with contextlib.suppress(OSError):
+            while chunk := conn.recv(65536):
+                got += len(chunk)
+        stop.set()
     assert got == 4 * _MIB, f'guest received {got} of {4 * _MIB} bytes'
 
 
@@ -117,14 +119,13 @@ def test_no_signal_is_ever_sent_to_an_already_reaped_group(serve, monkeypatch: p
     monkeypatch.setattr(os, 'killpg', spy)
     # Ended inside the block, so the spy also sees whatever ending the launch signals.
     with serve(to_stdio_of(choose, grace=1.0), name='k') as hatch:
-        conn = _dial(hatch.socket_path)
-        conn.sendall(b'ping\n')
-        assert conn.recv(64) == b'ping\n'
-        conn.shutdown(socket.SHUT_WR)
-        with contextlib.suppress(OSError):
-            while conn.recv(65536):
-                pass
-        conn.close()
+        with _dial(hatch.socket_path) as conn:
+            conn.sendall(b'ping\n')
+            assert conn.recv(64) == b'ping\n'
+            conn.shutdown(socket.SHUT_WR)
+            with contextlib.suppress(OSError):
+                while conn.recv(65536):
+                    pass
         assert _wait_until(lambda: bool(seen), timeout=15), 'the group was never collected'
     after_reap = [entry for entry in seen if entry[2] is not None]
     assert not after_reap, f'signal sent after the leader was reaped: {after_reap}'
@@ -160,17 +161,15 @@ def test_grace_zero_still_reaps(serve, monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(_stdio, '_reap', spy)
     hatch = serve(to_stdio_of(choose, max_conns=6, grace=0.0), name='z')
-    conns = []
-    try:
-        for _ in range(6):
-            conns.append(_dial(hatch.socket_path))
-        assert _wait_until(lambda: sum(v.proc is not None for v in verdicts) == 6), (
-            f'only {sum(v.proc is not None for v in verdicts)} of 6 connections were served'
-        )
-    finally:
-        hatch.close()
-        for conn in conns:
-            conn.close()
+    with contextlib.ExitStack() as conns:
+        try:
+            for _ in range(6):
+                conns.enter_context(_dial(hatch.socket_path))
+            assert _wait_until(lambda: sum(v.proc is not None for v in verdicts) == 6), (
+                f'only {sum(v.proc is not None for v in verdicts)} of 6 connections were served'
+            )
+        finally:
+            hatch.close()
     # The reap must have run at the handler's grace, not at the contract-rejection
     # budget; without this the test can pass vacuously.
     assert graces, 'no reap ran at all'
@@ -225,10 +224,9 @@ def test_transient_accept_errors_do_not_retire_the_hatch(serve, monkeypatch: pyt
     _dial(hatch.socket_path).close()
     assert _wait_until(lambda: failures['left'] == 0, timeout=15), 'accept() was never retried'
     monkeypatch.undo()
-    conn = _dial(hatch.socket_path)
-    conn.sendall(b'alive\n')
-    assert conn.recv(64) == b'alive\n', 'the hatch never recovered from a transient accept error'
-    conn.close()
+    with _dial(hatch.socket_path) as conn:
+        conn.sendall(b'alive\n')
+        assert conn.recv(64) == b'alive\n', 'the hatch never recovered from a transient accept error'
 
 
 # --------------------------------------------------------------------------- #
@@ -393,8 +391,7 @@ def test_the_kernel_propagates_the_commands_disposition(serve) -> None:
     """
 
     def outcome(argv: list[str], payload: bytes, *, half_close: bool) -> str:
-        with serve(to_stdio(argv, grace=1.0), name='d') as hatch:
-            conn = _dial(hatch.socket_path)
+        with serve(to_stdio(argv, grace=1.0), name='d') as hatch, _dial(hatch.socket_path) as conn:
             with contextlib.suppress(OSError):
                 conn.sendall(payload)
                 if half_close:
@@ -406,8 +403,6 @@ def test_the_kernel_propagates_the_commands_disposition(serve) -> None:
                 return 'reset'
             except OSError:
                 return 'error'
-            finally:
-                conn.close()
             return 'eof'
 
     assert outcome(['sh', '-c', 'cat >/dev/null; echo done'], b'x' * 4096, half_close=True) == 'eof'

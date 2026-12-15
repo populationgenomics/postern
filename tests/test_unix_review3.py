@@ -1,4 +1,8 @@
-"""Exit observation that must not reap, and teardown that must not stop at the leader."""
+"""A verdict's command: exit observation that must not reap, teardown that must not stop at the leader.
+
+Also what a verdict may not be (adopted with stderr on the guest's socket, used
+for two connections), and the drain behind a refusal.
+"""
 
 from __future__ import annotations
 
@@ -27,6 +31,18 @@ def _wait_until(pred, timeout: float = 20.0) -> bool:
     return pred()
 
 
+def _dial(hatch) -> socket.socket:
+    """A connection to ``hatch`` as its guest makes one; the caller closes it."""
+    conn = socket.socket(socket.AF_UNIX)
+    try:
+        conn.settimeout(_DEADLINE)
+        conn.connect(hatch.socket_path)
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
 def _beating(path: pathlib.Path, stale_after: float = 2.5) -> bool:
     try:
         return time.time() - path.stat().st_mtime < stale_after
@@ -48,10 +64,7 @@ def test_a_term_ignoring_group_member_does_not_survive_teardown(serve, tmp_path:
         f'(trap "" TERM; while : ; do date +%s > {heartbeat} ; sleep 0.5 ; done) &\nexec cat\n',
     ]
     hatch = serve(to_stdio(argv, max_conns=2, grace=1.0), name='esc')
-    conn = socket.socket(socket.AF_UNIX)
-    conn.settimeout(_DEADLINE)
-    try:
-        conn.connect(hatch.socket_path)
+    with _dial(hatch) as conn:
         conn.sendall(b'req\n')
         assert conn.recv(64) == b'req\n'
         assert _wait_until(lambda: _beating(heartbeat)), 'the command never started its background child'
@@ -61,8 +74,6 @@ def test_a_term_ignoring_group_member_does_not_survive_teardown(serve, tmp_path:
         assert _wait_until(lambda: not _beating(heartbeat)), (
             'a SIGTERM-ignoring member of the command group outlived teardown'
         )
-    finally:
-        conn.close()
 
 
 def test_the_escalation_test_is_not_vacuous(tmp_path: pathlib.Path) -> None:
@@ -127,14 +138,11 @@ def test_grace_still_bounds_the_wait_for_a_command_that_ignores_sigterm() -> Non
         [sys.executable, '-c', 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(300)']
     )
     left, right = socket.socketpair()
-    try:
+    with left, right:
         verdict._attach(right, 0.5)
         start = time.monotonic()
         verdict.dispose(0.5)
         elapsed = time.monotonic() - start
-    finally:
-        left.close()
-        right.close()
     assert verdict.proc is not None
     assert verdict.proc.returncode is not None, 'the command was left unreaped'
     assert elapsed < 10.0, f'teardown took {elapsed:.1f}s for a grace of 0.5'
@@ -168,15 +176,12 @@ def test_an_adopted_popen_with_stderr_merged_into_the_guest_socket_is_refused(se
         return verdict
 
     hatch = serve(to_stdio_of(choose, grace=1.0), name='fd2')
-    conn = socket.socket(socket.AF_UNIX)
-    conn.settimeout(_DEADLINE)
-    conn.connect(hatch.socket_path)
-    conn.shutdown(socket.SHUT_WR)
     got = b''
-    with contextlib.suppress(OSError):
-        while chunk := conn.recv(65536):
-            got += chunk
-    conn.close()
+    with _dial(hatch) as conn:
+        conn.shutdown(socket.SHUT_WR)
+        with contextlib.suppress(OSError):
+            while chunk := conn.recv(65536):
+                got += chunk
     hatch.close()
     assert leak.encode() not in got, 'the guest received the command diagnostics through fd 2'
     assert verdicts, 'the chooser never ran'
@@ -205,25 +210,19 @@ def test_a_reused_verdict_is_refused_without_disturbing_the_first_connection(ser
     """
     shared = Process(['cat'])
     hatch = serve(to_stdio_of(lambda _stream: shared, max_conns=4, grace=0.5), name='once')
-    first = socket.socket(socket.AF_UNIX)
-    first.settimeout(_DEADLINE)
-    first.connect(hatch.socket_path)
-    first.sendall(b'mine')
-    assert first.recv(16) == b'mine'
+    with _dial(hatch) as first:
+        first.sendall(b'mine')
+        assert first.recv(16) == b'mine'
 
-    second = socket.socket(socket.AF_UNIX)
-    second.settimeout(_DEADLINE)
-    second.connect(hatch.socket_path)
-    # The refusal a raw stream can express: end-of-stream, promptly.
-    assert second.recv(16) == b'', 'the reused verdict was accepted for a second connection'
-    second.close()
+        with _dial(hatch) as second:
+            # The refusal a raw stream can express: end-of-stream, promptly.
+            assert second.recv(16) == b'', 'the reused verdict was accepted for a second connection'
 
-    # And the first connection is untouched: still spliced, still alive.
-    first.sendall(b'still')
-    assert first.recv(16) == b'still', "the second connection's refusal disturbed the first"
-    assert shared.proc is not None
-    assert shared.proc.returncode is None, "the second connection tore down the first's command"
-    first.close()
+        # And the first connection is untouched: still spliced, still alive.
+        first.sendall(b'still')
+        assert first.recv(16) == b'still', "the second connection's refusal disturbed the first"
+        assert shared.proc is not None
+        assert shared.proc.returncode is None, "the second connection tore down the first's command"
 
 
 def test_proc_cannot_be_assigned_to_reach_the_adopted_path() -> None:
@@ -247,12 +246,8 @@ def test_proc_cannot_be_assigned_to_reach_the_adopted_path() -> None:
             verdict.proc = proc  # type: ignore[misc]
         verdict._proc = proc  # the private field is not an API, but _attach still checks
         left, right = socket.socketpair()
-        try:
-            with pytest.raises(ValueError, match=r'did not come from Process\.from_popen'):
-                verdict._attach(right, 0.5)
-        finally:
-            left.close()
-            right.close()
+        with left, right, pytest.raises(ValueError, match=r'did not come from Process\.from_popen'):
+            verdict._attach(right, 0.5)
     finally:
         with contextlib.suppress(OSError, subprocess.TimeoutExpired):
             proc.kill()
@@ -271,11 +266,8 @@ def test_a_refusal_does_not_cost_the_whole_grace(serve) -> None:
     hatch = serve(to_stdio_of(lambda _stream: None, max_conns=1, grace=5.0), name='fast')
     start = time.monotonic()
     for _ in range(2):
-        conn = socket.socket(socket.AF_UNIX)
-        conn.settimeout(_DEADLINE)
-        conn.connect(hatch.socket_path)
-        assert conn.recv(16) == b''  # the refusal
-        conn.close()
+        with _dial(hatch) as conn:
+            assert conn.recv(16) == b''  # the refusal
     elapsed = time.monotonic() - start
     assert elapsed < 2.0, f'two refusals at grace=5.0 took {elapsed:.1f}s'
 
@@ -289,12 +281,9 @@ def test_a_refusal_still_drains_queued_bytes_so_the_guest_reads_eof(serve) -> No
     what the guest already sent.
     """
     hatch = serve(to_stdio_of(lambda _stream: None, max_conns=1, grace=5.0), name='orderly')
-    conn = socket.socket(socket.AF_UNIX)
-    conn.settimeout(_DEADLINE)
-    conn.connect(hatch.socket_path)
-    conn.sendall(b'q' * 8192)  # queued, and nothing on the host will ever read it
-    assert conn.recv(16) == b'', 'a refusal with bytes queued did not end in end-of-stream'
-    conn.close()
+    with _dial(hatch) as conn:
+        conn.sendall(b'q' * 8192)  # queued, and nothing on the host will ever read it
+        assert conn.recv(16) == b'', 'a refusal with bytes queued did not end in end-of-stream'
 
 
 @pytest.mark.skipif(not sys.platform.startswith('linux'), reason='unix_release_sock resets the peer on Linux')
@@ -306,13 +295,7 @@ def test_the_drain_is_what_prevents_that_reset(serve, monkeypatch: pytest.Monkey
     """
     monkeypatch.setattr(_stdio, 'drain', lambda *_args: None)
     hatch = serve(to_stdio_of(lambda _stream: None, max_conns=1, grace=5.0), name='reset')
-    conn = socket.socket(socket.AF_UNIX)
-    conn.settimeout(_DEADLINE)
-    conn.connect(hatch.socket_path)
-    try:
+    with _dial(hatch) as conn, contextlib.suppress(BrokenPipeError):
         conn.sendall(b'q' * 8192)
         with pytest.raises(ConnectionResetError):
             conn.recv(65536)
-    except BrokenPipeError:
-        pass
-    conn.close()

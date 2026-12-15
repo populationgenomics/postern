@@ -39,12 +39,8 @@ def _dial(hatch, timeout=_DEADLINE):
 
 def _recv_all(sock):
     raw = b''
-    while True:
-        chunk = sock.recv(65536)
-        if not chunk:
-            break
+    while chunk := sock.recv(65536):
         raw += chunk
-    sock.close()
     return raw
 
 
@@ -56,17 +52,17 @@ def _exchange(hatch, payload):
     own socket buffers as soon as the payload outgrew them (as a real client such
     as git never does, since it interleaves).
     """
-    sock = _dial(hatch, timeout=_DEADLINE * 3)
+    with _dial(hatch, timeout=_DEADLINE * 3) as sock:
 
-    def send():
-        with contextlib.suppress(OSError):
-            sock.sendall(payload)
-            sock.shutdown(socket.SHUT_WR)
+        def send():
+            with contextlib.suppress(OSError):
+                sock.sendall(payload)
+                sock.shutdown(socket.SHUT_WR)
 
-    sender = threading.Thread(target=send, daemon=True)
-    sender.start()
-    raw = _recv_all(sock)
-    sender.join(_DEADLINE)
+        sender = threading.Thread(target=send, daemon=True)
+        sender.start()
+        raw = _recv_all(sock)
+        sender.join(_DEADLINE)
     return raw
 
 
@@ -218,14 +214,13 @@ def test_guest_reset_mid_splice_reaps_the_subprocess_and_frees_the_slot(serve):
         return verdicts[-1]
 
     hatch = serve(to_stdio_of(choose, max_conns=1, grace=1.0))
-    sock = _dial(hatch)
-    sock.sendall(b'half a request')
-    # The verdict describes the command; postern spawns it, so `proc` appears
-    # a moment after the chooser returns.
-    assert _until(lambda: bool(verdicts) and verdicts[0].proc is not None)
-    # RST rather than a clean FIN: the guest was killed, not closed.
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
-    sock.close()
+    with _dial(hatch) as sock:
+        sock.sendall(b'half a request')
+        # The verdict describes the command; postern spawns it, so `proc` appears
+        # a moment after the chooser returns.
+        assert _until(lambda: bool(verdicts) and verdicts[0].proc is not None)
+        # RST rather than a clean FIN at the close: the guest was killed, not closed.
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
     assert _until(lambda: _reaped(verdicts[0]))  # no host process left running
     assert _exchange(hatch, b'after') == b'after'  # the single slot came back
 
@@ -621,12 +616,11 @@ def test_verdicts_are_plain_data():
     assert dataclasses.is_dataclass(declared)
 
     left, right = socket.socketpair()
-    proc = subprocess.Popen(
-        [sys.executable, '-c', 'pass'], stdin=right.fileno(), stdout=right.fileno(), start_new_session=True
-    )
-    try:
-        assert Process.from_popen(proc).proc is proc
-    finally:
-        proc.wait(timeout=30)
-        left.close()
-        right.close()
+    with left, right:
+        proc = subprocess.Popen(
+            [sys.executable, '-c', 'pass'], stdin=right.fileno(), stdout=right.fileno(), start_new_session=True
+        )
+        try:
+            assert Process.from_popen(proc).proc is proc
+        finally:
+            proc.wait(timeout=30)
