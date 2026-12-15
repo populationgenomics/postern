@@ -7,7 +7,7 @@ port served by a host process.
 A postern is the small guarded gate through an otherwise sealed wall. That is the
 model: guest code runs with no network, no filesystem beyond a workspace, no
 capabilities — and reaches the outside world only through the hatches the host
-binds in and the ports it forwards. The security boundary is what those expose,
+opens. The security boundary is what those expose,
 not a coarse permission flag.
 
 ```python
@@ -100,8 +100,8 @@ and makes the entrypoint for **every** run.
 The init is a small static C program (`_init.c`, ~230 lines) that the Linux wheels
 carry, built for the wheel's architecture and stamped with its version; a profile
 uses it with no configuration. It needs nothing from the guest's rootfs, so the only
-things that need a Python interpreter in the sandbox are `run_python` and the stream
-hatch's `git_url` connector, and a rootfs for `run`/`run_bash` need not carry one. A
+things that need a Python interpreter in the sandbox are `run_python` and the Unix
+socket hatch's `git_url` connector, and a rootfs for `run`/`run_bash` need not carry one. A
 bare launch (`run_bash('true')`) costs about 2.9 ms.
 
 The init is a real PID 1. It marks *itself* `PR_SET_DUMPABLE=0` so a co-uid process
@@ -450,7 +450,7 @@ differs in four ways.
   entrypoint reaches it, not only a `run_python` guest. Every entrypoint binds and
   serves every configured hatch.
 
-Stream hatches are **named**, so a sandbox carries as many as it has resources:
+Unix socket hatches are **named**, so a sandbox carries as many as it has resources:
 each binds at `/run/postern/<name>.sock` and is exported as
 `$POSTERN_HATCH_<NAME>`, while the unnamed `GrpcHatch` keeps `$POSTERN_HATCH`.
 `hatch=` takes one hatch or a sequence. The in-guest connector that bridges a

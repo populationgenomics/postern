@@ -253,7 +253,7 @@ class SandboxProfile:
             is the tightest mapping. It is not the default because the deploy must
             then make every bind source — the workspace *and its parents*, the
             hatch socket's dir, the rootfs, and the files postern binds from its
-            own install (the packaged init, ``run_python``'s shim, a stream
+            own install (the packaged init, ``run_python``'s shim, a Unix socket
             hatch's connector), which a ``0700`` home directory above a virtualenv
             would hide — reachable by ``host_uid``. Setting it always asks for
             the drop, which sets the gid and clears the supplementary groups as
@@ -759,7 +759,7 @@ def _spawn(
             profile sets ``host_uid`` and this process is not root; or, with
             ``forwards``, bwrap neither starts the init nor fails in time.
         ChildProcessError: If something else in this process reaped bwrap.
-        ConnectionError: If a forward's handler cannot be reached.
+        ConnectionError: If a TCP socket hatch's handler cannot be reached.
         OSError: If the info pipe or, with ``forwards``, the hold socket cannot be made.
         RuntimeError: If ``cmd[0]`` is not on the launch's ``PATH``.
     """
@@ -838,7 +838,7 @@ def _forward_ports(
     profile: SandboxProfile,
     resources: contextlib.ExitStack,
 ) -> bool:
-    """Open each forward's port in the guest's network namespace and hand its listener, with ``token``, to the handler.
+    """Open each TCP socket hatch's port in the guest's network namespace and hand its listener to the handler.
 
     Returns:
         False if the init has exited, as one killed from outside while it waits
@@ -1350,7 +1350,7 @@ class Sandbox:
             code: ``POSTERN_CODE`` when ``work_argv`` runs the shim
                 (:meth:`run_python`); ``None`` for an arbitrary program, which reads
                 its own input.
-            launch_token: What each forward's handler receives with this launch's
+            launch_token: What each TCP socket hatch's handler receives with this launch's
                 listener (`handlers.Handoff.token`).
 
         Returns:
@@ -1425,7 +1425,7 @@ class Sandbox:
             timeout: Seconds before the launch is killed.
             max_output: Maximum total bytes of stdout and stderr to buffer. Output
                 beyond this is discarded and result.truncated is set.
-            launch_token: What each forward's handler receives with the launch's
+            launch_token: What each TCP socket hatch's handler receives with the launch's
                 listener, as :meth:`run` describes.
 
         Returns:
@@ -1523,7 +1523,7 @@ class Sandbox:
             IsolationError: If ``seccomp`` is disabled in the profile, there is no
                 guest init or launcher, the trivial launch fails, or the init, the
                 launcher or the port opener was built from another postern version.
-            ConnectionError: If a forward's handler cannot be reached.
+            ConnectionError: If a TCP socket hatch's handler cannot be reached.
             ChildProcessError: If something else in this process reaped a
                 launch's child.
         """

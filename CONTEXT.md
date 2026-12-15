@@ -13,7 +13,7 @@ gates the host opens.
 
 - **Guest** — the untrusted, host-supplied Python code run inside the sandbox.
   It is the thing the wall exists to contain. It sees only `/workspace`, a
-  read-only base system, its hatches and its forwarded ports; nothing of the host.
+  read-only base system and its hatches; nothing of the host.
 
 - **Controller** — the process that embeds postern: it builds each **Sandbox**
   and launches the guest. Trusted, and the holder of what the guest must not

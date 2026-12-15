@@ -1,4 +1,4 @@
-"""Stream-hatch regressions, grouped by cause rather than by symptom."""
+"""Unix socket hatch regressions, grouped by cause rather than by symptom."""
 
 from __future__ import annotations
 
