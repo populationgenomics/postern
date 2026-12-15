@@ -157,7 +157,7 @@ int main(int argc, char **argv) {
             as_bytes = (rlim_t)parse_number("--as", argv[++i]);
         } else if (strcmp(argv[i], "--hold") == 0 && i + 1 < argc) {
             unsigned long long fd = parse_number("--hold", argv[++i]);
-            if (fd > INT_MAX) {
+            if (fd < 3 || fd > INT_MAX) {
                 usage();
             }
             hold_fd = (int)fd;

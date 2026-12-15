@@ -158,6 +158,17 @@ def test_an_init_whose_hold_the_host_closes_unanswered_never_starts_the_command(
     assert 'the host closed it' in complaint
 
 
+@pytest.mark.parametrize('fd', ['2', 'x', '-1', '99999999999'], ids=['stdio', 'not-a-number', 'negative', 'too-big'])
+def test_an_init_given_a_hold_that_is_no_inherited_descriptor_refuses_to_run(fd):
+    # --unshare-user: a root bwrap without CAP_SYS_ADMIN cannot make its mount namespace outside one.
+    argv = ['bwrap', '--unshare-user', '--ro-bind', str(_sandbox._PACKAGED_INIT), '/init', '/init']
+    argv += ['--hold', fd, '--', '/init', '--version']
+    init = subprocess.run(argv, capture_output=True, text=True, timeout=30, check=False)
+    assert init.returncode == 2
+    assert init.stdout == ''
+    assert init.stderr.startswith(('postern-init: ', 'usage: postern-init '))
+
+
 def test_verify_accepts_the_init_it_was_built_with():
     Sandbox(SandboxProfile()).verify()
 
