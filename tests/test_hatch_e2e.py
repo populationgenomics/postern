@@ -44,19 +44,24 @@ def _echo(request, _context):
     return request
 
 
-def _install_echo(server):
+def _register(servicer, server):
+    """Stands in for a generated ``add_<Service>Servicer_to_server``: ``servicer`` is the method itself."""
     handler = grpc.method_handlers_generic_handler(
         'svc.Echo',
-        {'Allowed': grpc.unary_unary_rpc_method_handler(_echo, request_deserializer=bytes, response_serializer=bytes)},
+        {
+            'Allowed': grpc.unary_unary_rpc_method_handler(
+                servicer, request_deserializer=bytes, response_serializer=bytes
+            )
+        },
     )
     server.add_generic_rpc_handlers((handler,))
 
 
 def test_guest_reaches_allowlisted_method_and_is_denied_the_rest():
     hatch = GrpcHatch(allowlist={_ALLOWED})
-    _install_echo(hatch._server)
-    result = Sandbox(SandboxProfile(), hatch=hatch).run_python(_GUEST)
-    hatch.close()
+    hatch.add_servicer(_register, _echo)
+    with Sandbox(SandboxProfile(), hatch=hatch) as sandbox:
+        result = sandbox.run_python(_GUEST)
     assert result.ok, result.stderr
     assert 'ALLOWED ping' in result.stdout
     assert 'DENIED PERMISSION_DENIED' in result.stdout
@@ -66,7 +71,7 @@ def test_guest_reaches_allowlisted_method_and_is_denied_the_rest():
 def test_guest_has_no_network_but_still_reaches_the_hatch():
     # The hatch works over the bound UDS even though the netns has no route out.
     hatch = GrpcHatch(allowlist={_ALLOWED})
-    _install_echo(hatch._server)
+    hatch.add_servicer(_register, _echo)
     code = (
         'import os, socket, grpc\n'
         'try:\n'
@@ -77,9 +82,42 @@ def test_guest_has_no_network_but_still_reaches_the_hatch():
         ".unary_unary('/svc.Echo/Allowed', request_serializer=bytes, response_deserializer=bytes)\n"
         "print('HATCH', stub(b'hi', timeout=15).decode())\n"
     )
-    result = Sandbox(SandboxProfile(), hatch=hatch).run_python(code)
-    hatch.close()
+    with Sandbox(SandboxProfile(), hatch=hatch) as sandbox:
+        result = sandbox.run_python(code)
     assert result.ok, result.stderr
     assert 'no-egress' in result.stdout
     assert 'EGRESS' not in result.stdout
     assert 'HATCH hi' in result.stdout
+
+
+_ASK = (
+    'import os, grpc\n'
+    "stub = grpc.insecure_channel('unix:' + os.environ['POSTERN_HATCH'])"
+    ".unary_unary('/svc.Echo/Allowed', request_serializer=bytes, response_deserializer=bytes)\n"
+    "print(stub(b'', timeout=15).decode())\n"
+)
+
+
+def test_each_launch_is_served_by_the_servicer_its_token_made():
+    hatch = GrpcHatch(allowlist={_ALLOWED})
+    hatch.add_servicer_factory(_register, lambda launch_token: lambda _request, _context: launch_token)
+    with Sandbox(SandboxProfile(), hatch=hatch) as sandbox:
+        first = sandbox.run_python(_ASK, launch_token=b'launch-1')
+        second = sandbox.run_python(_ASK, launch_token=b'launch-2')
+    assert first.ok, first.stderr
+    assert second.ok, second.stderr
+    assert (first.stdout.strip(), second.stdout.strip()) == ('launch-1', 'launch-2')
+
+
+def test_two_launches_at_once_are_each_served_their_own():
+    hatch = GrpcHatch(allowlist={_ALLOWED})
+    hatch.add_servicer_factory(_register, lambda launch_token: lambda _request, _context: launch_token)
+    with (
+        Sandbox(SandboxProfile(), hatch=hatch) as sandbox,
+        sandbox.start_python(_ASK, launch_token=b'launch-1') as one,
+        sandbox.start_python(_ASK, launch_token=b'launch-2') as two,
+    ):
+        first, second = one.communicate(timeout=60), two.communicate(timeout=60)
+    assert first.ok, first.stderr
+    assert second.ok, second.stderr
+    assert (first.stdout.strip(), second.stdout.strip()) == ('launch-1', 'launch-2')

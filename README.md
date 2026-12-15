@@ -279,6 +279,50 @@ The bare `Sandbox` has **no third-party dependencies and no cloud dependency** �
 it is a Linux primitive. The gRPC hatch pulls `grpcio` via the `grpc` extra; the
 Unix socket hatch (below) is stdlib-only.
 
+## gRPC hatch
+
+A `GrpcHatch` is configuration: an allowlist and the servicers behind it. It
+serves nothing itself, so there is nothing to start or close, and one hatch may
+be given to any number of sandboxes and launches, concurrent ones included.
+
+Every launch is served by a `grpc.Server` of its own, with its own listener and
+thread pool, from before the guest's command starts until the launch's `Process`
+is closed. Two launches share none of it, so one guest cannot starve another's
+pool or reach another's listener.
+
+```python
+hatch = GrpcHatch(allowlist={'/greeter.Greeter/SayHello'})
+# One servicer object for every launch:
+hatch.add_servicer(greeter_pb2_grpc.add_GreeterServicer_to_server, MyGreeter())
+# Or a servicer per launch, made from the token the caller gave the launch:
+hatch.add_servicer_factory(
+    greeter_pb2_grpc.add_GreeterServicer_to_server,
+    lambda launch_token: MyGreeter(session=sessions[launch_token]),
+)
+Sandbox(profile, hatch=hatch).run_python(guest_code, launch_token=b'session-4')
+```
+
+Like a TCP socket hatch's, the token names a launch and is not a credential: the
+caller chooses it, and postern gives it to nothing in the guest. What it buys a
+servicer is knowing which launch is calling, without trusting anything the guest
+sends.
+
+**Threads.** A servicer's methods run on its launch's pool, up to `max_workers`
+(8) at once. A servicer registered with `add_servicer` is shared, so concurrent
+launches call it from their own pools at the same time. A factory runs on the
+thread that starts the launch, and an exception from it fails that launch
+unchanged. Register every servicer before the first launch. None of these
+threads may `os.fork()`.
+
+**The socket.** Each launch's socket is bound in a directory made for that launch
+under `TMPDIR`, which only the controller can enter (mode 0700). The socket is
+mode 0600 and owned by the guest's host uid, the one uid that has to connect to
+it, and is bound into the guest read-only. With `host_uid=`, bwrap runs at
+another uid than the controller and has to traverse the directory, so it is
+opened to traversal (0711) once the socket is restricted; `TMPDIR` itself must
+then be traversable by that uid. The directory is removed when the launch's
+`Process` is closed.
+
 ## TCP socket hatches
 
 A tool that speaks HTTP or another TCP protocol, and cannot be pointed at a Unix
@@ -573,10 +617,10 @@ there anyway.
 
 ## Public API
 
-- `Sandbox(profile=None, *, hatch=None, forwards=())` — `.run(argv)`, `.run_bash(script, *, shell='bash')`, `.run_python(code)` → `ProcResult(returncode, stdout, stderr, ok)`; `.start(argv)`, `.start_bash(script, *, shell='bash')`, `.start_python(code)` → `Process`, and `await .astart(...)`, `.astart_bash(...)`, `.astart_python(...)` → `AsyncProcess` ([streaming and stopping](#streaming-and-stopping-a-run)); `.verify()` (fail-closed boot check, raises `IsolationError`, as does any launch with no guest init or launcher, whose launcher fails, on a glibc older than 2.24, where pidfds do not work, or whose workspace would bind a cgroupfs in writable, which includes one whose mount table cannot be read or whose workspace cannot be resolved). All three bind and serve every configured hatch, get the identical bwrap profile, and run under the guest init with the same rlimits and orphan reaping ([above](#pid-1-and-the-resource-backstops)); they differ only in what the init's child execs. `hatch` takes one hatch or a sequence, with at most one *unnamed* hatch since that one owns a fixed guest env var. `forwards` takes `TcpSocketHatch`s with distinct guest ports, at most 64 ([TCP socket hatches](#tcp-socket-hatches)); every run and start method takes `launch_token=b''`, `bytes` of at most `postern.handlers.MAX_TOKEN` (256), which each handler receives with the launch's listener; a sandbox without forwards takes one and sends it nowhere.
+- `Sandbox(profile=None, *, hatch=None, forwards=())` — `.run(argv)`, `.run_bash(script, *, shell='bash')`, `.run_python(code)` → `ProcResult(returncode, stdout, stderr, ok)`; `.start(argv)`, `.start_bash(script, *, shell='bash')`, `.start_python(code)` → `Process`, and `await .astart(...)`, `.astart_bash(...)`, `.astart_python(...)` → `AsyncProcess` ([streaming and stopping](#streaming-and-stopping-a-run)); `.verify()` (fail-closed boot check, raises `IsolationError`, as does any launch with no guest init or launcher, whose launcher fails, on a glibc older than 2.24, where pidfds do not work, or whose workspace would bind a cgroupfs in writable, which includes one whose mount table cannot be read or whose workspace cannot be resolved). All three bind and serve every configured hatch, get the identical bwrap profile, and run under the guest init with the same rlimits and orphan reaping ([above](#pid-1-and-the-resource-backstops)); they differ only in what the init's child execs. `hatch` takes one hatch or a sequence, with at most one *unnamed* hatch since that one owns a fixed guest env var. `forwards` takes `TcpSocketHatch`s with distinct guest ports, at most 64 ([TCP socket hatches](#tcp-socket-hatches)); every run and start method takes `launch_token=b''`, `bytes` of at most `postern.handlers.MAX_TOKEN` (256), which each TCP socket hatch's handler receives with the launch's listener and each `GrpcHatch` servicer factory is called with; a sandbox with neither takes one and sends it nowhere.
 - `Process` — `.output()` → iterator of `(stream, bytes)`; `.terminate(*, grace=5.0)`, `.kill()`, `.wait(timeout=None)`, `.communicate(timeout=None)` → `ProcResult`, `.close()`; `.pid`, `.returncode`, `.terminated`; a context manager. `AsyncProcess` is the same run for asyncio: `async for` over `.output()`, `await .wait()`, `await .communicate(timeout=None)`, `await .aclose()`, `async with`.
 - `SandboxProfile(workspace=None, rootfs=None, python='python3', ro_binds=[], required_ro_binds=[], stubs=None, env=..., seccomp=True, cgroup_namespace=True, rlimit_nproc=1024, rlimit_as=None, guest_uid=65534, guest_gid=65534, host_uid=None, host_gid=None)` and `SandboxProfile.with_venv(venv, **kw)`. `ro_binds=` are `--ro-bind-try` (a missing source is skipped silently); `required_ro_binds=` are `--ro-bind` (a missing source fails the launch), for a bind the guest cannot run without. `host_uid=` is the uid the guest's processes have in the host's namespace, as `guest_uid=` is theirs in the sandbox's: `None` is the controller's own, and a root controller that sets it runs bwrap at that non-root uid, while a `Sandbox` built from it under any other controller raises `IsolationError`; the deploy must then make every bind source, and the files postern binds from its own install, reachable by it. The guest init is the one installed with postern ([above](#pid-1-and-the-resource-backstops)); a launch without it raises `IsolationError`. `verify()` checks the init and the launcher were built from this postern version. `stubs=` injects a dir or list of files at `/run/postern/stubs`, prepended to `PYTHONPATH`. `cgroup_namespace=False` launches without a cgroup namespace, for a kernel that has none ([isolation](#isolation)). `rlimit_nproc=`/`rlimit_as=` are applied by the guest init, so every entrypoint gets them.
-- `postern.grpc.GrpcHatch(allowlist, *, socket_path=None)` — `.add_servicer(register_fn, servicer)`; `with hatch.accepting(): ...`. (`grpc` extra.)
+- `postern.grpc.GrpcHatch(allowlist, *, max_workers=8)` — `.add_servicer(register_fn, servicer)` serves one servicer to every launch; `.add_servicer_factory(register_fn, factory)` serves each launch the servicer `factory(launch_token)` returns. Configuration only, with nothing to start or close: each launch gets a `grpc.Server`, socket and pool of `max_workers` threads of its own, from before the guest's command starts until its `Process` is closed. (`grpc` extra.)
 - `postern.unix.UnixSocketHatch(handler, *, name='stream', socket_path=None, max_conns=8, backlog=64, grace=5.0)` — a raw bidirectional byte stream over the sandbox UDS, reached as a plain file at `$POSTERN_HATCH_<NAME>`, so `run()` works and not only `run_python()`. Named, so several coexist: one socket per resource. Stdlib-only. `with hatch.accepting(): ...`, and `close()` is terminal as `GrpcHatch`'s is.
   - `handler(stream) -> Process | None`: return `Process(argv, cwd=None, env=None, stderr=DEVNULL)` to hand the connection to a subprocess as its stdio, or `None` to refuse. The hatch spawns it, so the descriptor is in ordinary-stdio shape (blocking, no signal-driven I/O, no socket timeouts) before there is a child to race.
   - `Process.from_popen(popen)` adopts a subprocess you spawned yourself, for what the declarative form does not cover (`pass_fds`, `user=`, an rlimit). An already-spawned verdict can only be validated, and it has none of the declarative path's `stderr`/`env`/`cwd` defaults.

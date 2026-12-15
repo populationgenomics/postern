@@ -9,9 +9,11 @@ from __future__ import annotations
 import contextlib
 import importlib
 import logging
+import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import typing
@@ -278,18 +280,20 @@ def test_workspace_del_cannot_raise_even_if_logging_does(tmp_path, monkeypatch):
 def test_each_hatch_logs_its_lifecycle_at_info(caplog, method):
     grpc_hatch = GrpcHatch(allowlist=set())
     stream_hatch = UnixSocketHatch(_refusing, name='life')
-    with caplog.at_level(logging.INFO, logger='postern'):
-        for hatch in (grpc_hatch, stream_hatch):
-            hatch.start()
-        if method == 'close':
-            for hatch in (grpc_hatch, stream_hatch):
-                hatch.close()
-
-    infos = [r for r in caplog.records if r.levelno == logging.INFO]
+    directory = tempfile.mkdtemp(prefix='postern-')  # short: pytest's tmp_path can outgrow a sockaddr_un
+    try:
+        with contextlib.ExitStack() as launch, caplog.at_level(logging.INFO, logger='postern'):
+            launch.enter_context(grpc_hatch.serving(f'{directory}/hatch.sock', b''))
+            stream_hatch.start()
+            if method == 'close':
+                launch.close()
+                stream_hatch.close()
+            infos = [r for r in caplog.records if r.levelno == logging.INFO]
+    finally:
+        stream_hatch.close()
+        shutil.rmtree(directory)
     names = {r.name for r in infos}
     assert names == {'postern.grpc', 'postern.unix'}, 'both hatches log lifecycle, or the README is wrong'
-    grpc_hatch.close()
-    stream_hatch.close()
 
 
 def test_reimporting_postern_does_not_stack_null_handlers():

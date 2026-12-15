@@ -64,7 +64,6 @@ def main() -> int:
     hatch.add_servicer(greeter_pb2_grpc.add_GreeterServicer_to_server, Greeter())
     sandbox = Sandbox(SandboxProfile.with_venv(pathlib.Path(sys.prefix)), hatch=hatch)
     result = sandbox.run_python(_GUEST, timeout=120)
-    hatch.close()
     print('--- guest stdout ---')
     print(result.stdout)
     print('--- guest stderr ---')
