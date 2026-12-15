@@ -28,7 +28,8 @@ gates the host opens.
   a host file's owner. bwrap maps the first onto its own real uid, so the host
   uid is the uid bwrap runs as: the controller's own, unless a root controller
   sets `SandboxProfile(host_uid=...)` and the **launcher** drops bwrap to it.
-  `host_gid` is the gid such a drop gives.
+  `host_gid` is the gid such a drop gives. Only root can drop: a profile that
+  sets `host_uid` raises under any other controller.
 
 - **Sandbox** — the sealed wall. One bubblewrap-launched process with the
   hardened profile: empty network namespace (no egress), surgical read-only

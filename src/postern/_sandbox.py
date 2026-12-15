@@ -180,7 +180,9 @@ class IsolationError(RuntimeError):
     guest init or launcher, whose launcher fails before bwrap runs, or on a glibc
     whose ``posix_spawn`` forks; by a launch that could not hold the guest's
     init by pidfd, without which a stop could not be sure of reaching it; and by a
-    launch whose workspace would bind a cgroupfs in writable.
+    launch whose workspace would bind a cgroupfs in writable. Raised when a
+    :class:`Sandbox` is built, and by a launch, if the profile sets ``host_uid``
+    and the controller is not root, which alone can apply it.
     """
 
 
@@ -253,9 +255,10 @@ class SandboxProfile:
             hatch socket's dir, the rootfs, and the files postern binds from its
             own install (the packaged init, ``run_python``'s shim, a stream
             hatch's connector), which a ``0700`` home directory above a virtualenv
-            would hide — reachable by ``host_uid``. A controller that is not root
-            cannot drop and ignores it, but it must still be 1 to 4294967294, as
-            the gid it pairs with must be 0 to 4294967294.
+            would hide — reachable by ``host_uid``. Only a root controller can
+            drop: under any other, building a :class:`Sandbox` from the profile
+            raises :class:`IsolationError`. It must be 1 to 4294967294, and the
+            gid it pairs with 0 to 4294967294.
         host_gid: The gid those processes have in the host's user namespace when
             ``host_uid`` is applied. ``None`` reuses ``guest_gid``, and ``None``
             for that too keeps the controller's gid.
@@ -336,14 +339,24 @@ def bwrap_credentials(profile: SandboxProfile, euid: int) -> list[str]:
         euid: The controller's effective uid; a drop is only possible from 0.
 
     Returns:
-        ``--uid``, and ``--gid`` when there is one, or ``[]`` for no drop. Empty
-        unless ``host_uid`` is set and ``euid`` is 0, because an unprivileged
-        bwrap must still be able to reach every bind source — the workspace *and
-        its parents*, the hatch socket's directory, the rootfs, the init — or the
-        launch fails with ``Permission denied``.
+        ``--uid``, and ``--gid`` when there is one, or ``[]`` for no drop, which
+        is the default: a bwrap at another uid must still be able to reach every
+        bind source — the workspace *and its parents*, the hatch socket's
+        directory, the rootfs, the init — or the launch fails with
+        ``Permission denied``.
+
+    Raises:
+        IsolationError: If ``host_uid`` is set and ``euid`` is not 0. Only root
+            can change uid, and bwrap at the controller's own uid, gid and groups
+            is not what the profile asks for.
     """
-    if euid != 0 or profile.host_uid is None:
+    if profile.host_uid is None:
         return []
+    if euid != 0:
+        raise IsolationError(
+            f'SandboxProfile.host_uid={profile.host_uid} needs a root controller to drop bwrap to it; '
+            f'this one runs at uid {euid}'
+        )
     flags = ['--uid', str(profile.host_uid)]
     gid = profile.host_gid if profile.host_gid is not None else profile.guest_gid
     if gid is not None:
@@ -1140,6 +1153,7 @@ class Sandbox:
         if self._profile.init is not None and not os.path.isabs(self._profile.init):
             raise ValueError(f'SandboxProfile.init must be an absolute path, got {os.fspath(self._profile.init)!r}')
         _check_host_ids(self._profile)
+        bwrap_credentials(self._profile, os.geteuid())  # for its raise: every launch would raise the same
         if self._profile.workspace is not None:
             self._workspace = pathlib.Path(self._profile.workspace)
             self._own_workspace = False
