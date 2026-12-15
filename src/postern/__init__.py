@@ -3,7 +3,7 @@
 Run untrusted Python in an OS-isolated `Sandbox` (bubblewrap: empty network
 namespace, surgical filesystem, dropped capabilities, seccomp) whose *only*
 interface to the outside is a hatch. `postern.grpc.GrpcHatch` exposes host gRPC
-methods gated by an allowlist; `postern.stream.StreamHatch` exposes one raw byte
+methods gated by an allowlist; `postern.unix.UnixSocketHatch` exposes one raw byte
 stream per resource. The security boundary is what the hatch exposes, not a
 coarse permission flag.
 
@@ -19,7 +19,7 @@ coarse permission flag.
 
 The bare `Sandbox` has no third-party dependencies and no cloud dependency — it
 is a Linux + bubblewrap primitive. The gRPC hatch lives behind the ``grpc``
-extra; the stream hatch is stdlib-only.
+extra; the Unix socket hatch is stdlib-only.
 
 Logging: every module logs to ``logging.getLogger('postern.<module>')``. This
 package attaches a `logging.NullHandler` to ``postern`` and does nothing else —

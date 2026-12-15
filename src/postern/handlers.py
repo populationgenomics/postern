@@ -1,17 +1,18 @@
-"""Port forwards: a TCP port inside the guest, served by a handler process on the host.
+"""The handler side of a TCP socket hatch: receive each launch's listener and serve it.
 
-A `PortForward` names a port in the guest and the *handler* that serves it: a host
-process the caller runs, listening on a Unix socket of its own (the handler's
-*control socket*). For each launch postern opens a listening TCP socket on that
-port inside the guest's network namespace, from the host, and hands it to the
-handler over the control socket. The handler accepts the guest's connections on
+A `postern.tcp.TcpSocketHatch` names a port in the guest and the *handler* that
+serves it: a host process the caller runs, listening on a Unix socket of its own
+(the handler's *control socket*). For each launch postern opens a listening TCP
+socket on that port inside the guest's network namespace, from the host, and hands
+it to the handler over the control socket. The handler accepts the guest's connections on
 it directly: no byte passes through postern or through a relay in the guest, and
 nothing of postern runs in the guest to serve the port.
 
     import threading
 
     from postern import Sandbox
-    from postern.forward import HandoffError, PortForward, Receiver
+    from postern.handlers import HandoffError, Receiver
+    from postern.tcp import TcpSocketHatch
 
     # The handler, in a process of its own:
     with Receiver('/run/files/control.sock') as receiver:
@@ -28,7 +29,7 @@ nothing of postern runs in the guest to serve the port.
                 ...                                         # an ordinary TCP connection
 
     # The controller:
-    sandbox = Sandbox(profile, forwards=[PortForward(8080, '/run/files/control.sock')])
+    sandbox = Sandbox(profile, forwards=[TcpSocketHatch(8080, '/run/files/control.sock')])
     sandbox.run(['curl', 'http://127.0.0.1:8080/x'], launch_token=b'launch-17')   # handoff.token
 
 A handoff arrives once bwrap has set the launch's sandbox up and before the
@@ -80,7 +81,6 @@ from __future__ import annotations
 
 import array
 import contextlib
-import dataclasses
 import errno
 import os
 import select
@@ -108,28 +108,8 @@ class HandoffError(Exception):
     """A control connection did not carry a handoff: refused, and the `Receiver` serves on."""
 
 
-@dataclasses.dataclass(frozen=True)
-class PortForward:
-    """Serve ``guest_port`` on the guest's loopback with the handler listening at ``handler``.
-
-    Attributes:
-        guest_port: The TCP port, 1 to 65535. Postern opens it from the host, so a
-            port below 1024 needs no capability in the guest.
-        handler: The handler's control socket, a Unix socket a `Receiver` listens on.
-    """
-
-    guest_port: int
-    handler: str | os.PathLike[str]
-
-    def __post_init__(self) -> None:
-        if isinstance(self.guest_port, bool) or not isinstance(self.guest_port, int):
-            raise TypeError(f'PortForward.guest_port must be an int, got {self.guest_port!r}')
-        if not 1 <= self.guest_port <= 65535:
-            raise ValueError(f'PortForward.guest_port must be 1 to 65535, got {self.guest_port}')
-
-
 class Handoff:
-    """One launch's listener for one forward, as its handler receives it.
+    """One launch's listener for one TCP socket hatch, as its handler receives it.
 
     Use it as a context manager, or call :meth:`close`: it holds the listener and
     the launch's control connection.
@@ -202,7 +182,7 @@ class Handoff:
                 return None
             if self.control.fileno() in events:
                 if _more_queued(self.control):
-                    raise ValueError('unexpected message on a port forward control connection')
+                    raise ValueError('unexpected message on a handoff control connection')
                 return None
             connection = self._try_accept()
             if connection is not None:
@@ -367,7 +347,7 @@ def _take(control: socket.socket) -> Handoff:
     try:
         parsed = None if len(fds) != 1 or cut or _more_queued(control) else _parse(received)
         if parsed is None:
-            raise ValueError(f'malformed port forward handoff: {len(received)} bytes with {len(fds)} descriptors')
+            raise ValueError(f'malformed handoff: {len(received)} bytes with {len(fds)} descriptors')
     except BaseException:
         for fd in fds:
             os.close(fd)
@@ -384,7 +364,7 @@ def _take(control: socket.socket) -> Handoff:
         or listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) != 1
     ):
         listener.close()
-        raise ValueError('a port forward handoff carried something other than a listening TCP socket')
+        raise ValueError('a handoff carried something other than a listening TCP socket')
     listener.setblocking(False)
     return Handoff(port, listener, control, token=token)
 
@@ -426,10 +406,24 @@ def _more_queued(control: socket.socket) -> bool:
     return bool(control.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT))
 
 
-def hand_over(forward: PortForward, listener: socket.socket, *, timeout: float, token: bytes = b'') -> socket.socket:
-    """Send ``listener`` and the launch's ``token`` to ``forward``'s handler.
+def hand_over(
+    handler: str | os.PathLike[str],
+    guest_port: int,
+    listener: socket.socket,
+    *,
+    timeout: float,
+    token: bytes = b'',
+) -> socket.socket:
+    """Send ``listener`` and the launch's ``token`` to the handler whose control socket is ``handler``.
 
     The returned control connection is the launch's to close.
+
+    Args:
+        handler: The control socket a `Receiver` listens on.
+        guest_port: The port ``listener`` serves in the guest, which the handoff carries.
+        listener: The listening socket to hand over.
+        timeout: Seconds the handler has to take it.
+        token: The launch token, at most `MAX_TOKEN` bytes.
 
     Raises:
         TypeError: If ``token`` is not bytes.
@@ -438,19 +432,19 @@ def hand_over(forward: PortForward, listener: socket.socket, *, timeout: float, 
             ``timeout`` seconds.
     """
     check_token(token)
-    message = _FRAME_HEADER.pack(forward.guest_port, len(token)) + token
+    message = _FRAME_HEADER.pack(guest_port, len(token)) + token
     control = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     try:
         control.settimeout(timeout)
         try:
-            control.connect(os.fspath(forward.handler))
+            control.connect(os.fspath(handler))
             control.sendmsg(  # one seqpacket message: sent whole or not at all
                 [message],
                 [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', [listener.fileno()]))],
             )
         except OSError as exc:
             raise ConnectionError(
-                f'port forward {forward.guest_port}: cannot hand the listener to {os.fspath(forward.handler)!r}: {exc}'
+                f'TCP socket hatch {guest_port}: cannot hand the listener to {os.fspath(handler)!r}: {exc}'
             ) from exc
         control.settimeout(None)
     except BaseException:

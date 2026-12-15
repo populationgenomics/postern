@@ -12,8 +12,8 @@ import time
 
 import pytest
 
-import postern.stream as stream_module
-from postern.stream import Process, StreamHatch, splice_subprocess
+import postern.unix as unix_module
+from postern.unix import Process, UnixSocketHatch, splice_subprocess
 
 _DEADLINE = 25.0
 
@@ -47,7 +47,7 @@ def test_a_term_ignoring_group_member_does_not_survive_teardown(tmp_path: pathli
         '-c',
         f'(trap "" TERM; while : ; do date +%s > {heartbeat} ; sleep 0.5 ; done) &\nexec cat\n',
     ]
-    hatch = StreamHatch(splice_subprocess(argv), name='esc', max_conns=2, grace=1.0)
+    hatch = UnixSocketHatch(splice_subprocess(argv), name='esc', max_conns=2, grace=1.0)
     hatch.start()
     conn = socket.socket(socket.AF_UNIX)
     conn.settimeout(_DEADLINE)
@@ -115,7 +115,7 @@ def test_await_command_never_waits_on_a_pid_that_is_no_longer_ours() -> None:
     verdict._proc = finished
     try:
         start = time.monotonic()
-        stream_module._await_command(verdict)
+        unix_module._await_command(verdict)
         waited = time.monotonic() - start
     finally:
         stranger.kill()
@@ -169,7 +169,7 @@ def test_an_adopted_popen_with_stderr_merged_into_the_guest_socket_is_refused() 
         verdicts.append(verdict)
         return verdict
 
-    hatch = StreamHatch(handler, name='fd2', grace=1.0)
+    hatch = UnixSocketHatch(handler, name='fd2', grace=1.0)
     hatch.start()
     try:
         conn = socket.socket(socket.AF_UNIX)
@@ -209,7 +209,7 @@ def test_a_reused_verdict_is_refused_without_disturbing_the_first_connection() -
     connection's command.
     """
     shared = Process(['cat'])
-    hatch = StreamHatch(lambda _stream: shared, name='once', max_conns=4, grace=0.5)
+    hatch = UnixSocketHatch(lambda _stream: shared, name='once', max_conns=4, grace=0.5)
     hatch.start()
     try:
         first = socket.socket(socket.AF_UNIX)
@@ -277,7 +277,7 @@ def test_a_refusal_does_not_cost_the_whole_grace() -> None:
     Waiting the full ``grace`` for a *first* byte the guest never sends is a slot it
     takes with nothing but ``connect()``, renewably.
     """
-    hatch = StreamHatch(lambda _stream: None, name='fast', max_conns=1, grace=5.0)
+    hatch = UnixSocketHatch(lambda _stream: None, name='fast', max_conns=1, grace=5.0)
     hatch.start()
     try:
         start = time.monotonic()
@@ -301,7 +301,7 @@ def test_a_refusal_still_drains_queued_bytes_so_the_guest_reads_eof() -> None:
     protocol error rather than as "the exchange is over". So a refusal has to consume
     what the guest already sent.
     """
-    hatch = StreamHatch(lambda _stream: None, name='orderly', max_conns=1, grace=5.0)
+    hatch = UnixSocketHatch(lambda _stream: None, name='orderly', max_conns=1, grace=5.0)
     hatch.start()
     try:
         conn = socket.socket(socket.AF_UNIX)
@@ -321,8 +321,8 @@ def test_the_drain_is_what_prevents_that_reset(monkeypatch: pytest.MonkeyPatch) 
     Linux-gated because the reset is ``unix_release_sock``'s doing: on darwin the
     same unread queue at last close gives the peer a plain end-of-stream.
     """
-    monkeypatch.setattr(stream_module, '_drain', lambda *_args: None)
-    hatch = StreamHatch(lambda _stream: None, name='reset', max_conns=1, grace=5.0)
+    monkeypatch.setattr(unix_module, '_drain', lambda *_args: None)
+    hatch = UnixSocketHatch(lambda _stream: None, name='reset', max_conns=1, grace=5.0)
     hatch.start()
     try:
         conn = socket.socket(socket.AF_UNIX)

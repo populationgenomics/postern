@@ -1,4 +1,4 @@
-"""Teardown invariants for the stream hatch: nothing outlives its connection.
+"""Teardown invariants for the Unix socket hatch: nothing outlives its connection.
 
 Each test pins one thing a hostile guest must not be able to make the host keep —
 a subprocess, a slot, a thread, the ability to exit — after its connection is over.
@@ -26,7 +26,7 @@ from collections.abc import Callable, Iterator
 
 import pytest
 
-from postern.stream import Process, Stream, StreamHatch, splice_subprocess
+from postern.unix import Process, Stream, UnixSocketHatch, splice_subprocess
 
 _HEARTBEAT_STALE_AFTER = 3.0
 
@@ -71,7 +71,7 @@ def heartbeat(tmp_path: pathlib.Path) -> Iterator[pathlib.Path]:
 
 def test_teardown_reaches_the_whole_process_group(heartbeat: pathlib.Path) -> None:
     """A background child of the command must not survive the connection."""
-    hatch = StreamHatch(splice_subprocess(_command(heartbeat)), name='g', max_conns=2, grace=1.0)
+    hatch = UnixSocketHatch(splice_subprocess(_command(heartbeat)), name='g', max_conns=2, grace=1.0)
     hatch.start()
     try:
         conn = socket.socket(socket.AF_UNIX)
@@ -92,7 +92,7 @@ def test_a_child_left_behind_does_not_hold_the_connection_open(heartbeat: pathli
     connection* open: the guest never reads end-of-stream and the run hangs until its
     timeout. Teardown signals the process group.
     """
-    hatch = StreamHatch(splice_subprocess(_command(heartbeat)), name='p', max_conns=1, grace=1.0)
+    hatch = UnixSocketHatch(splice_subprocess(_command(heartbeat)), name='p', max_conns=1, grace=1.0)
     hatch.start()
     try:
         conn = socket.socket(socket.AF_UNIX)
@@ -130,7 +130,7 @@ def test_a_verdict_handed_to_a_closing_hatch_is_still_reaped() -> None:
     otherwise grow the host's process table without bound.
     """
     started: list[Process] = []
-    hatch = StreamHatch(splice_subprocess(['sh', '-c', 'exec sleep 30']), name='r', max_conns=4, grace=0.5)
+    hatch = UnixSocketHatch(splice_subprocess(['sh', '-c', 'exec sleep 30']), name='r', max_conns=4, grace=0.5)
 
     def handler(stream: Stream) -> Process:
         verdict = splice_subprocess(['sh', '-c', 'exec sleep 30'])(stream)
@@ -187,7 +187,7 @@ def test_process_refuses_pipes() -> None:
 
 def test_close_tears_down_an_in_flight_splice(heartbeat: pathlib.Path) -> None:
     """close() must release what is in flight, not merely stop accepting."""
-    hatch = StreamHatch(splice_subprocess(_command(heartbeat)), name='c', max_conns=2, grace=1.0)
+    hatch = UnixSocketHatch(splice_subprocess(_command(heartbeat)), name='c', max_conns=2, grace=1.0)
     hatch.start()
     conn = socket.socket(socket.AF_UNIX)
     conn.connect(hatch.socket_path)
@@ -198,7 +198,7 @@ def test_close_tears_down_an_in_flight_splice(heartbeat: pathlib.Path) -> None:
     # On Linux, closing a listening socket does not wake a thread blocked in
     # accept(), so close() has to shut it down first or leak the accept thread for
     # the life of the process — one per closed hatch.
-    assert _wait_until(lambda: not [t for t in threading.enumerate() if t.name.startswith('postern-stream')])
+    assert _wait_until(lambda: not [t for t in threading.enumerate() if t.name.startswith('postern-unix')])
     conn.close()
 
 
@@ -214,8 +214,8 @@ def test_the_controller_process_can_still_exit(tmp_path: pathlib.Path) -> None:
     script = (
         f'import sys; sys.path.insert(0, {src!r})\n'
         'import socket, time\n'
-        'from postern.stream import StreamHatch, splice_subprocess\n'
-        f'h = StreamHatch(splice_subprocess({argv!r}), name="x", grace=1.0)\n'
+        'from postern.unix import UnixSocketHatch, splice_subprocess\n'
+        f'h = UnixSocketHatch(splice_subprocess({argv!r}), name="x", grace=1.0)\n'
         'h.start()\n'
         'c = socket.socket(socket.AF_UNIX)\n'
         'c.connect(h.socket_path)\n'

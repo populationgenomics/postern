@@ -73,7 +73,7 @@ jobs:
       - run: |
           sudo /usr/bin/python3 -m venv /opt/postern-root
           sudo /opt/postern-root/bin/pip install -q dist/*.whl pytest
-          sudo /opt/postern-root/bin/python -m pytest -q -p no:cacheprovider tests/test_launch_e2e.py tests/test_forward_e2e.py
+          sudo /opt/postern-root/bin/python -m pytest -q -p no:cacheprovider tests/test_launch_e2e.py tests/test_tcp_e2e.py
 
   seccomp-drift:
     # The authoritative drift check: regenerate the blob from the syscall lists with

@@ -20,7 +20,7 @@ gates the host opens.
   reach: its environment, its descriptors, its credentials. Usually a threaded
   server, at any uid, root included. A **GrpcHatch**'s servicers run in it. The
   *host* is the side of the wall it is on, the namespaces outside the sandbox,
-  which holds other processes too: a **PortForward**'s handler is one.
+  which holds other processes too: a **TcpSocketHatch**'s handler is one.
 
 - **Guest uid, host uid** — the two uids every guest process has. `guest_uid` is
   the one inside the sandbox's user namespace, which the guest sees (`65534` by
@@ -43,11 +43,13 @@ gates the host opens.
   a prepared environment. A profile is a value — no side effects until a Sandbox
   runs it.
 
-- **Hatch** — a gate reached as a Unix socket, one of the guest's two kinds of
-  channel to the outside (the other is a **PortForward**). A `Protocol`
-  (`socket_path`, `accepting()`) the Sandbox binds in and nothing else. The
-  security boundary is not a permission flag but *what the hatch exposes*. Two
-  adapters: `GrpcHatch` and `StreamHatch`.
+- **Hatch** — a gate through the wall: a socket the guest connects to and the
+  host serves, the guest's only kind of channel to the outside. The security
+  boundary is not a permission flag but *what the hatch exposes*. Three kinds.
+  `GrpcHatch` and `UnixSocketHatch` are Unix sockets the Sandbox binds in, given
+  as `hatch=`: adapters of the `Hatch` `Protocol` (`socket_path`,
+  `accepting()`). `TcpSocketHatch` is a TCP port on the guest's loopback, given
+  as `forwards=`.
 
 - **GrpcHatch** — the gRPC adapter of the Hatch seam. Serves host-provided
   servicers over the sandbox's Unix domain socket, gated by a method
@@ -55,12 +57,12 @@ gates the host opens.
   it with a generated stub over `unix:$POSTERN_HATCH`. Requires the `grpc`
   extra.
 
-- **StreamHatch** — the raw-stream adapter of the Hatch seam. One socket per
+- **UnixSocketHatch** — the raw-stream adapter of the Hatch seam. One socket per
   resource; per accepted connection a handler decides whether its bytes are
   spliced to a host-side subprocess's stdio. Named, so a sandbox carries several
   (`$POSTERN_HATCH_<NAME>`). Stdlib-only.
 
-- **PortForward** — a TCP port on the guest's loopback served by a **handler**, a
+- **TcpSocketHatch** — a TCP port on the guest's loopback served by a **handler**, a
   host process the caller runs. Per launch postern opens the port inside the
   guest's network namespace from the host (the **port opener**, `postern-listen`,
   `_listen.c`) and hands the listening socket to the handler over its **control
@@ -150,6 +152,6 @@ gates the host opens.
 ## Layering
 
 The bare **Sandbox** is a Linux + bubblewrap primitive with no third-party and no
-cloud dependency. **GrpcHatch** lives behind the `grpc` extra; **StreamHatch** is
-stdlib. Consumers inject *policy* — which servicers, which allowlist, which
-handler, which profile — not isolation mechanics.
+cloud dependency. **GrpcHatch** lives behind the `grpc` extra; **UnixSocketHatch**
+and **TcpSocketHatch** are stdlib. Consumers inject *policy* — which servicers,
+which allowlist, which handler, which profile — not isolation mechanics.

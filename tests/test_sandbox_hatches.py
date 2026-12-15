@@ -30,7 +30,7 @@ class _FakeHatch:
 
 
 class _FakeNamedHatch(_FakeHatch):
-    """A named hatch, as StreamHatch is: its own guest socket and env var."""
+    """A named hatch, as UnixSocketHatch is: its own guest socket and env var."""
 
     def __init__(self, name, path=None):
         super().__init__(path or f'/tmp/postern-{name}.sock')  # noqa: S108 — not opened
@@ -74,7 +74,7 @@ def test_two_unnamed_hatches_are_rejected():
 
 # -- named hatches: several of a kind, one socket per resource --------------- #
 def test_several_named_hatches_are_allowed():
-    # The point of naming: a stream hatch per resource, which a single-hatch
+    # The point of naming: a Unix socket hatch per resource, which a single-hatch
     # sandbox could not express.
     a, b, c = _FakeNamedHatch('repo_a'), _FakeNamedHatch('repo_b'), _FakeNamedHatch('repo_c')
     sandbox = Sandbox(hatch=[a, b, c])

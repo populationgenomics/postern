@@ -9,7 +9,7 @@
  *
  *   - close every descriptor from --close-from up, so bwrap and the guest
  *     inherit only the ones the controller put below it (stdio, the --info-fd pipe,
- *     the seccomp filter and, with port forwards, the init's --hold socket),
+ *     the seccomp filter and, with TCP socket hatches, the init's --hold socket),
  *     whatever a library left without O_CLOEXEC;
  *   - with --uid, drop to that non-root uid, and to --gid, with no supplementary groups,
  *     and confirm the drop cannot be undone;

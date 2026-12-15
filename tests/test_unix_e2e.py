@@ -1,6 +1,6 @@
-"""End-to-end: sealed sandbox + stream hatch, reached from both entrypoints.
+"""End-to-end: sealed sandbox + Unix socket hatch, reached from both entrypoints.
 
-Where ``test_stream_hatch`` covers the hatch, this covers the *wiring*: the socket
+Where ``test_unix_hatch`` covers the hatch, this covers the *wiring*: the socket
 arrives inside the jail under its name, a guest with no network reaches it and
 nothing else, and a **bare argv** entrypoint gets the capability, not just guest
 Python. The clone is a real ``git clone`` inside bubblewrap against a real ``git
@@ -18,7 +18,7 @@ import subprocess
 import pytest
 
 from postern import Sandbox, SandboxProfile, available
-from postern.stream import StreamHatch, git_url, splice_subprocess
+from postern.unix import UnixSocketHatch, git_url, splice_subprocess
 
 pytestmark = pytest.mark.skipif(not available(), reason='requires Linux + bubblewrap')
 
@@ -65,7 +65,7 @@ def origin_repo(tmp_path):
 
 
 def test_guest_python_reaches_a_named_stream_hatch():
-    hatch = StreamHatch(splice_subprocess(['cat']), name='echo')
+    hatch = UnixSocketHatch(splice_subprocess(['cat']), name='echo')
     result = Sandbox(SandboxProfile(), hatch=hatch).run_python(_GUEST)
     hatch.close()
     assert result.ok, result.stderr
@@ -73,7 +73,7 @@ def test_guest_python_reaches_a_named_stream_hatch():
 
 
 def test_guest_has_no_network_but_still_reaches_the_stream_hatch():
-    hatch = StreamHatch(splice_subprocess(['cat']), name='echo')
+    hatch = UnixSocketHatch(splice_subprocess(['cat']), name='echo')
     code = (
         'import socket\n'
         'try:\n'
@@ -91,7 +91,7 @@ def test_guest_has_no_network_but_still_reaches_the_stream_hatch():
 
 def test_the_guest_cannot_change_the_mode_of_a_hatch_socket_it_can_still_reach():
     # The socket is the guest's by kernel uid unless bwrap drops to another, so only the read-only bind refuses this.
-    hatch = StreamHatch(splice_subprocess(['cat']), name='echo')
+    hatch = UnixSocketHatch(splice_subprocess(['cat']), name='echo')
     code = (
         'import os\n'
         'try:\n'
@@ -111,7 +111,7 @@ def test_the_guest_cannot_change_the_mode_of_a_hatch_socket_it_can_still_reach()
 def test_bare_argv_entrypoint_clones_through_the_hatch(origin_repo):
     # `git` is the work argv the init execs, with nothing in-guest to relay
     # through: the clone works because the hatch is a file the guest opens.
-    hatch = StreamHatch(splice_subprocess(['git', 'upload-pack', str(origin_repo)]), name='repo')
+    hatch = UnixSocketHatch(splice_subprocess(['git', 'upload-pack', str(origin_repo)]), name='repo')
     sandbox = Sandbox(SandboxProfile(), hatch=hatch)
     result = sandbox.run(
         [
@@ -196,7 +196,7 @@ def test_bulk_bytes_move_both_ways_through_the_bound_in_connector() -> None:
     says nothing about the full-duplex case.
     """
     size = 64 * 1024 * 1024
-    hatch = StreamHatch(splice_subprocess(['cat']), name='duplex', grace=5.0)
+    hatch = UnixSocketHatch(splice_subprocess(['cat']), name='duplex', grace=5.0)
     try:
         sandbox = Sandbox(SandboxProfile(), hatch=hatch)
         try:
