@@ -106,13 +106,21 @@ def test_a_writable_bind_that_carries_a_cgroupfs_is_refused(cgroupfs, sandbox_on
         sandbox.run(['true'])
 
 
-@needs_bwrap
-def test_a_bind_source_that_cannot_be_resolved_fails_the_launch(monkeypatch):
-    def unresolvable(path):
-        raise FileNotFoundError(path)
+def _remove(workspace):
+    workspace.rmdir()
 
-    with Sandbox() as sandbox:
-        monkeypatch.setattr(_sandbox.os.path, 'realpath', unresolvable)
+
+def _loop(workspace):
+    workspace.rmdir()
+    workspace.symlink_to(workspace)
+
+
+@needs_bwrap
+@pytest.mark.parametrize('spoil', [_remove, _loop], ids=['missing', 'symlink-loop'])
+def test_a_bind_source_that_cannot_be_resolved_fails_the_launch(tmp_path, spoil):
+    workspace = tmp_path / 'workspace'
+    with Sandbox(SandboxProfile(workspace=workspace)) as sandbox:
+        spoil(workspace)
         with pytest.raises(IsolationError, match='cannot resolve'):
             sandbox.run(['true'])
 

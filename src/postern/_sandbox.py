@@ -1260,7 +1260,8 @@ class Sandbox:
             raise IsolationError(f'cannot read {_MOUNTINFO} to check the writable binds: {exc}') from exc
         for source in (self._workspace, *(hatch.socket_path for hatch in self._hatches)):
             try:
-                resolved = os.path.realpath(source)
+                # strict: without it realpath returns what it could not resolve as written.
+                resolved = os.path.realpath(source, strict=True)
             except OSError as exc:
                 raise IsolationError(f'cannot resolve {os.fspath(source)!r} to check it as a writable bind') from exc
             point = _cgroupfs_bound_with(resolved, mounts)

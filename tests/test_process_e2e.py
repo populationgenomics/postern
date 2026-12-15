@@ -376,6 +376,7 @@ class _RecordingHatch:
         return self
 
     def __enter__(self) -> None:
+        pathlib.Path(self.socket_path).touch()
         self.serving = True
 
     def __exit__(self, *_exc: object) -> None:
