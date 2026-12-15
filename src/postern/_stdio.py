@@ -82,8 +82,8 @@ calling ``waitpid(-1)``, ``multiprocessing``, an asyncio child watcher, ``SIGCHL
 set to ``SIG_IGN`` — teardown silently skips the process-group kill. ``Popen``
 synthesises an exit status of 0 on ``ECHILD``, which is indistinguishable from a
 clean exit, and signalling on that ambiguity would aim a stale group kill at
-another connection's command. What leaks is the command's *children*; the worker
-thread and the slot come back.
+another connection's command. What leaks is the command's *children*; the
+connection's thread and the slot come back.
 
 **Caveat 2 — a grandchild that leaves the process group escapes teardown.** A
 shell's ``&`` child stays in the group; a sidecar that calls ``setsid()`` leaves
