@@ -63,7 +63,8 @@ _READ_CGROUP_NS = "import os; print(os.readlink('/proc/self/ns/cgroup'))"
 
 
 def test_guest_gets_its_own_cgroup_namespace():
-    result = Sandbox().run_python(_READ_CGROUP_NS)
+    with Sandbox() as sandbox:
+        result = sandbox.run_python(_READ_CGROUP_NS)
     assert result.ok, result.stderr
     assert result.stdout.strip() != os.readlink('/proc/self/ns/cgroup')
 
@@ -71,7 +72,8 @@ def test_guest_gets_its_own_cgroup_namespace():
 def test_cgroup_namespace_false_leaves_the_guest_in_the_workers():
     # On a kernel that has cgroup namespaces, so this also shows the option is
     # not best-effort: bwrap would have unshared one here had it been asked to try.
-    result = Sandbox(SandboxProfile(cgroup_namespace=False)).run_python(_READ_CGROUP_NS)
+    with Sandbox(SandboxProfile(cgroup_namespace=False)) as sandbox:
+        result = sandbox.run_python(_READ_CGROUP_NS)
     assert result.ok, result.stderr
     assert result.stdout.strip() == os.readlink('/proc/self/ns/cgroup')
 
