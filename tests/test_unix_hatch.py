@@ -295,6 +295,38 @@ def test_a_function_that_raises_drops_its_connection_and_is_warned_of_escaped(se
         assert '\n' not in record.getMessage()
 
 
+@pytest.mark.parametrize('gone', [BrokenPipeError, ConnectionResetError, ConnectionAbortedError])
+def test_a_function_that_raises_because_the_guest_went_away_is_logged_at_debug_only(serve, caplog, gone):
+    def handle(connection, _token):
+        connection.recv(16)
+        raise gone('the guest went away')
+
+    hatch = serve(on_thread(handle), name='files')
+    with caplog.at_level(logging.DEBUG, logger='postern.handlers'):
+        assert _exchange(hatch, b'x') == b''
+        assert _until(lambda: any('ended early' in r.getMessage() for r in caplog.records))
+    assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
+        (logging.DEBUG, f"a connection on hatch files ended early: '{gone.__name__}: the guest went away'")
+    ]
+
+
+def test_a_function_that_raises_once_its_launch_has_ended_is_logged_at_debug_only(serve, caplog):
+    entered = threading.Event()
+
+    def handle(connection, _token):
+        entered.set()
+        if not connection.recv(1):  # the guest sends nothing: only the launch ending returns this
+            raise RuntimeError('short read')
+
+    hatch = serve(on_thread(handle), name='files')
+    with _dial(hatch), caplog.at_level(logging.DEBUG, logger='postern.handlers'):
+        assert entered.wait(_DEADLINE)
+        hatch.close()
+    assert [(r.levelno, r.getMessage()) for r in caplog.records if r.levelno != logging.INFO] == [
+        (logging.DEBUG, "the launch ended with a connection in flight on hatch files: 'RuntimeError: short read'")
+    ]
+
+
 def test_a_function_runs_for_at_most_max_conns_connections_at_once(serve):
     running = threading.Semaphore(0)
     release = threading.Event()

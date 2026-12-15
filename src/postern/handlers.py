@@ -156,6 +156,8 @@ _ACCEPT_RETRY_S = 0.05
 _DEFAULT_MAX_CONNS = 8
 # How long ending a launch waits for the threads that serve its connections.
 _END_TIMEOUT_S = 5.0
+# What a connection raises once its peer has gone away, which a guest does at will.
+_PEER_GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 
 
 class HandoffError(Exception):
@@ -776,10 +778,15 @@ def on_thread(
     ``handle`` runs on guest input. An exception from it drops that connection
     and is logged at WARNING, the traceback at DEBUG; the hatch serves on. The
     guest then reads end-of-stream: what it is still sending is discarded first,
-    for up to 5 seconds. Up to
-    ``max_conns`` calls run at once for one launch, each on its own thread, and
-    two launches share none, so ``handle`` is called concurrently wherever one
-    object is given to more than one. It must not ``os.fork()``.
+    for up to 5 seconds. Two kinds of exception are the guest's doing and not a
+    fault in ``handle``, and are logged at DEBUG only: a ``BrokenPipeError``,
+    ``ConnectionResetError`` or ``ConnectionAbortedError``, which a guest that
+    goes away mid-connection causes, and any exception once the launch has ended
+    and postern has shut the connection down.
+
+    Up to ``max_conns`` calls run at once for one launch, each on its own thread,
+    and two launches share none, so ``handle`` is called concurrently wherever
+    one object is given to more than one. It must not ``os.fork()``.
 
     Args:
         handle: Serves one connection.
@@ -801,16 +808,27 @@ def on_thread(
 
     def handler(handoff: Handoff) -> None:
         hatch = _hatch(handoff)
+        ended = threading.Event()
 
         def serve(connection: socket.socket) -> None:
             try:
                 handle(connection, handoff.token)
             except Exception as exc:  # noqa: BLE001 — it runs on guest input; contain it to this connection
-                _log.report_handler_failure(log, hatch, exc)
+                # The guest picks how many of the first two fire, so neither is a WARNING.
+                if ended.is_set():
+                    log.debug('the launch ended with a connection in flight on hatch %s: %s', hatch, _log.Guest(exc))
+                elif isinstance(exc, _PEER_GONE):
+                    log.debug('a connection on hatch %s ended early: %s', hatch, _log.Guest(exc))
+                else:
+                    _log.report_handler_failure(log, hatch, exc)
                 # So that the guest reads end-of-stream, as for a refusal, and not a reset for what it had sent.
                 _stdio.drain(connection, _stdio.DEFAULT_GRACE)
 
-        connections = _Connections(handoff, serve, _stdio.unblock, max_conns)
+        def stop(connection: socket.socket) -> None:
+            ended.set()
+            _stdio.unblock(connection)
+
+        connections = _Connections(handoff, serve, stop, max_conns)
         handoff._endings.callback(connections.end)  # noqa: SLF001 — this module's own
 
     return handler

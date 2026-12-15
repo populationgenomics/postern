@@ -690,7 +690,9 @@ caller stops it for `start*`.
   hatches). A hatch that failed to start logs neither.
 - **`DEBUG`** — what a well-behaved guest drives at its own rate: a `choose`
   refusing by policy (that is it working), a connection in flight when its
-  launch ends, and the traceback behind a `WARNING` handler failure.
+  launch ends, a `handle` that raised because the guest went away mid-connection
+  (`BrokenPipeError`, `ConnectionResetError`, `ConnectionAbortedError`), and the
+  traceback behind a `WARNING` handler failure.
 
 Nothing is rate-limited or aggregated: every event gets a line.
 
@@ -700,7 +702,9 @@ malformed input logs once per connection at the default level. That is
 deliberate — a host bug that only fires on hostile input is exactly what you
 want to see — but it means a `choose` should refuse by returning `None`
 (`DEBUG`), a `handle` by returning, and either raise only when something is
-genuinely wrong.
+genuinely wrong. A `handle` does its own I/O on the connection, so the errors a
+departing guest causes there, and anything it raises once its launch has ended,
+are `DEBUG`.
 
 **Guest-derived values are never interpolated raw, tracebacks included.** A gRPC
 method name, and a handler exception's type, message and traceback, are passed to
