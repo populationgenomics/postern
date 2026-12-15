@@ -1,21 +1,22 @@
-"""The handoff protocol without a sandbox: validation, and what a handler accepts on its control socket."""
+"""The handoff to a service without a sandbox: validation, and what a `Receiver` accepts on its control socket."""
 
 from __future__ import annotations
 
 import array
 import asyncio
+import contextlib
 import pathlib
 import socket
 import stat
 import sys
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Generator
 
 import pytest
 
 from postern import Sandbox, SandboxProfile, handlers
-from postern.handlers import Handoff, HandoffError, Receiver, hand_over
+from postern.handlers import Handoff, HandoffError, Receiver, handing, to_service
 from postern.tcp import TcpSocketHatch
 
 pytestmark = pytest.mark.skipif(sys.platform != 'linux', reason='control sockets are Linux AF_UNIX SOCK_SEQPACKET')
@@ -24,13 +25,19 @@ pytestmark = pytest.mark.skipif(sys.platform != 'linux', reason='control sockets
 @pytest.mark.parametrize('port', [0, 65536, -1])
 def test_a_port_out_of_range_is_refused(port):
     with pytest.raises(ValueError, match='1 to 65535'):
-        TcpSocketHatch(port, '/x.sock')
+        TcpSocketHatch(port, to_service('/x.sock'))
 
 
 @pytest.mark.parametrize('port', [True, '8080', 80.0])
 def test_a_port_that_is_not_an_int_is_refused(port):
     with pytest.raises(TypeError):
-        TcpSocketHatch(port, '/x.sock')
+        TcpSocketHatch(port, to_service('/x.sock'))
+
+
+@pytest.mark.parametrize('handler', ['/x.sock', pathlib.Path('/x.sock'), None])
+def test_a_handler_that_is_not_callable_is_refused_and_pointed_at_to_service(handler):
+    with pytest.raises(TypeError, match=r'pass postern\.handlers\.to_service\(path\)'):
+        TcpSocketHatch(8080, handler)
 
 
 def test_forwards_take_only_tcp_socket_hatches():
@@ -38,26 +45,55 @@ def test_forwards_take_only_tcp_socket_hatches():
         Sandbox(forwards=[(8080, '/x.sock')])  # pyright: ignore[reportArgumentType]
 
 
+@contextlib.contextmanager
+def _launch(
+    receiver: Receiver, listener: socket.socket, token: bytes = b'', *, name: str | None = None
+) -> Generator[None, None, None]:
+    """One launch's handoff of ``listener`` to the service at ``receiver``, which ends when the block is left."""
+    port = None if name is not None else 8080
+    with handing(to_service(receiver.path, timeout=5), listener, token, name=name, guest_port=port):
+        yield
+
+
 def test_a_handoff_delivers_the_listener_and_ends_at_the_launch_end(tmp_path: pathlib.Path):
-    with Receiver(tmp_path / 'h.sock') as receiver, socket.create_server(('127.0.0.1', 0)) as listener:
-        control = hand_over(receiver.path, 8080, listener, timeout=5)
-        with receiver.receive() as handoff:
-            assert handoff.guest_port == 8080
-            port = listener.getsockname()[1]
+    with Receiver(tmp_path / 'h.sock') as receiver:
+        listener = socket.create_server(('127.0.0.1', 0))
+        port = listener.getsockname()[1]
+        with _launch(receiver, listener):
+            assert listener.fileno() == -1, 'the controller keeps no listener once the service has it'
+            handoff = receiver.receive()
+            assert (handoff.guest_port, handoff.name) == (8080, None)
             with socket.create_connection(('127.0.0.1', port), timeout=5) as client:
                 accepted = handoff.accept()
                 assert accepted is not None
                 with accepted:
                     client.sendall(b'x')
                     assert accepted.recv(1) == b'x'
-            control.close()
+        with handoff:
             assert handoff.accept() is None
 
 
-def _message(port: int, token: bytes = b'', *, length: int | None = None) -> bytes:
-    """A hand-over message as postern frames it, with its stated token length open to corruption."""
+def test_a_handoff_for_a_unix_socket_hatch_carries_its_name_and_a_unix_listener(tmp_path: pathlib.Path):
+    with Receiver(tmp_path / 'h.sock') as receiver:
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(tmp_path / 'repo.sock'))
+        listener.listen()
+        with _launch(receiver, listener, b'launch-17', name='repo'), receiver.receive() as handoff:
+            assert (handoff.name, handoff.guest_port, handoff.token) == ('repo', None, b'launch-17')
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                client.connect(str(tmp_path / 'repo.sock'))
+                accepted = handoff.accept()
+                assert accepted is not None
+                with accepted:
+                    client.sendall(b'x')
+                    assert accepted.recv(1) == b'x'
+
+
+def _message(port: int, token: bytes = b'', *, length: int | None = None, kind: int = 1, name: bytes = b'') -> bytes:
+    """A handoff message as postern frames it, with its stated token length and its kind open to corruption."""
     stated = len(token) if length is None else length
-    return port.to_bytes(2, 'big') + stated.to_bytes(2, 'big') + token
+    header = bytes([kind]) + port.to_bytes(2, 'big') + len(name).to_bytes(2, 'big') + stated.to_bytes(2, 'big')
+    return header + name + token
 
 
 @pytest.mark.parametrize(
@@ -70,6 +106,11 @@ def _message(port: int, token: bytes = b'', *, length: int | None = None) -> byt
         (_message(8080, b'abc', length=2), True),
         (_message(8080, b'abc', length=4), True),
         (_message(8080, bytes(257)), True),
+        (_message(8080, kind=3), True),
+        (_message(8080, name=b'repo'), True),
+        (_message(8080, kind=2, name=b'repo'), True),
+        (_message(0, kind=2), True),
+        (_message(0, kind=2, name=b'rep\xff'), True),
     ],
     ids=[
         'no-descriptor',
@@ -79,6 +120,11 @@ def _message(port: int, token: bytes = b'', *, length: int | None = None) -> byt
         'token-longer-than-stated',
         'token-shorter-than-stated',
         'token-past-the-longest',
+        'unknown-kind',
+        'tcp-with-a-name',
+        'unix-with-a-port',
+        'unix-with-no-name',
+        'unix-name-not-ascii',
     ],
 )
 def test_a_malformed_handoff_is_refused(tmp_path: pathlib.Path, message: bytes, with_listener: bool):
@@ -95,10 +141,12 @@ def test_a_malformed_handoff_is_refused(tmp_path: pathlib.Path, message: bytes, 
 
 
 def test_a_handoff_of_something_other_than_a_listener_is_refused(tmp_path: pathlib.Path):
-    with Receiver(tmp_path / 'h.sock') as receiver, socket.socket() as not_listening:
-        hand_over(receiver.path, 8080, not_listening, timeout=5).close()
-        with pytest.raises(HandoffError, match='listening TCP socket'):
-            receiver.receive()
+    with (
+        Receiver(tmp_path / 'h.sock') as receiver,
+        _launch(receiver, socket.socket()),
+        pytest.raises(HandoffError, match='listening TCP socket'),
+    ):
+        receiver.receive()
 
 
 def test_closing_the_receiver_removes_its_socket(tmp_path: pathlib.Path):
@@ -175,13 +223,21 @@ def test_a_handoff_with_a_message_past_its_frame_is_refused(tmp_path: pathlib.Pa
             receiver.receive()
 
 
-def test_a_handoff_of_a_unix_listener_is_refused(tmp_path: pathlib.Path):
-    with Receiver(tmp_path / 'h.sock') as receiver, socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as unix:
-        unix.bind(str(tmp_path / 'other.sock'))
-        unix.listen()
-        hand_over(receiver.path, 8080, unix, timeout=5).close()
-        with pytest.raises(HandoffError, match='listening TCP socket'):
-            receiver.receive()
+@pytest.mark.parametrize('name', [None, 'repo'], ids=['unix-listener-for-a-tcp-hatch', 'tcp-listener-for-a-unix-hatch'])
+def test_a_handoff_of_a_listener_of_the_other_kind_is_refused(tmp_path: pathlib.Path, name: str | None):
+    if name is None:
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(tmp_path / 'other.sock'))
+        listener.listen()
+    else:
+        listener = socket.create_server(('127.0.0.1', 0))
+    kind = 'TCP' if name is None else 'Unix'
+    with (
+        Receiver(tmp_path / 'h.sock') as receiver,
+        _launch(receiver, listener, name=name),
+        pytest.raises(HandoffError, match=f'listening {kind} socket'),
+    ):
+        receiver.receive()
 
 
 def test_a_silent_control_connection_times_out(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
@@ -193,13 +249,13 @@ def test_a_silent_control_connection_times_out(tmp_path: pathlib.Path, monkeypat
 
 
 def test_a_receiver_serves_on_after_refusing_a_connection(tmp_path: pathlib.Path):
-    with Receiver(tmp_path / 'h.sock') as receiver, socket.create_server(('127.0.0.1', 0)) as listener:
+    with Receiver(tmp_path / 'h.sock') as receiver:
         with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as bad:
             bad.connect(receiver.path)
             bad.sendall(b'junk')
             with pytest.raises(HandoffError):
                 receiver.receive()
-        with hand_over(receiver.path, 8080, listener, timeout=5), receiver.receive() as handoff:
+        with _launch(receiver, socket.create_server(('127.0.0.1', 0))), receiver.receive() as handoff:
             assert handoff.guest_port == 8080
 
 
@@ -214,17 +270,19 @@ def test_an_empty_message_during_a_launch_is_not_its_end(tmp_path: pathlib.Path)
     with (
         Receiver(tmp_path / 'h.sock') as receiver,
         socket.create_server(('127.0.0.1', 0)) as listener,
-        hand_over(receiver.path, 8080, listener, timeout=5) as control,
-        receiver.receive() as handoff,
+        socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as control,
     ):
-        control.send(b'')
-        with pytest.raises(ValueError, match='unexpected message'):
-            handoff.accept()
+        control.connect(receiver.path)
+        fds = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', [listener.fileno()]))]
+        control.sendmsg([_message(8080)], fds)
+        with receiver.receive() as handoff:
+            control.send(b'')
+            with pytest.raises(ValueError, match='unexpected message'):
+                handoff.accept()
 
 
 def test_closing_a_handoff_ends_an_accept_waiting_on_it(tmp_path: pathlib.Path):
-    with Receiver(tmp_path / 'h.sock') as receiver, socket.create_server(('127.0.0.1', 0)) as listener:
-        control = hand_over(receiver.path, 8080, listener, timeout=5)
+    with Receiver(tmp_path / 'h.sock') as receiver, _launch(receiver, socket.create_server(('127.0.0.1', 0))):
         handoff = receiver.receive()
         result: list[object] = []
         waiter = threading.Thread(target=lambda: result.append(handoff.accept()))
@@ -232,7 +290,6 @@ def test_closing_a_handoff_ends_an_accept_waiting_on_it(tmp_path: pathlib.Path):
         time.sleep(0.2)
         handoff.close()
         waiter.join(5)
-        control.close()
         assert not waiter.is_alive()
         assert result == [None]
 
@@ -262,18 +319,18 @@ def test_a_handoff_serves_from_an_event_loop(tmp_path: pathlib.Path):
         writer.close()
 
     async def main() -> bytes:
-        with Receiver(tmp_path / 'h.sock') as receiver, socket.create_server(('127.0.0.1', 0)) as listener:
+        with Receiver(tmp_path / 'h.sock') as receiver:
+            listener = socket.create_server(('127.0.0.1', 0))
             port = listener.getsockname()[1]
-            control = hand_over(receiver.path, 8080, listener, timeout=5)
-            handoff = await asyncio.to_thread(receiver.receive)
-            serving = asyncio.create_task(_serve_in_a_loop(handoff, echo))
-            reader, writer = await asyncio.open_connection('127.0.0.1', port)
-            writer.write(b'hi')
-            writer.write_eof()
-            reply = await reader.read()
-            writer.close()
-            control.close()  # the launch ends
-            await asyncio.wait_for(serving, 5)
+            with _launch(receiver, listener):
+                handoff = await asyncio.to_thread(receiver.receive)
+                serving = asyncio.create_task(_serve_in_a_loop(handoff, echo))
+                reader, writer = await asyncio.open_connection('127.0.0.1', port)
+                writer.write(b'hi')
+                writer.write_eof()
+                reply = await reader.read()
+                writer.close()
+            await asyncio.wait_for(serving, 5)  # the launch has ended
             return reply
 
     assert asyncio.run(main()) == b'echo:hi'
@@ -281,11 +338,13 @@ def test_a_handoff_serves_from_an_event_loop(tmp_path: pathlib.Path):
 
 @pytest.mark.parametrize('token', [b'', b'launch-17', bytes(range(256))], ids=['none', 'text', 'longest-binary'])
 def test_a_handoff_carries_the_token_it_was_sent_with(tmp_path: pathlib.Path, token: bytes):
-    with Receiver(tmp_path / 'h.sock') as receiver, socket.create_server(('127.0.0.1', 0)) as listener:
-        control = hand_over(receiver.path, 8080, listener, timeout=5, token=token)
-        with control, receiver.receive() as handoff:
-            assert handoff.token == token
-            assert handoff.guest_port == 8080
+    with (
+        Receiver(tmp_path / 'h.sock') as receiver,
+        _launch(receiver, socket.create_server(('127.0.0.1', 0)), token),
+        receiver.receive() as handoff,
+    ):
+        assert handoff.token == token
+        assert handoff.guest_port == 8080
 
 
 @pytest.mark.parametrize('with_forwards', [True, False], ids=['forwards', 'no-forwards'])
@@ -297,7 +356,7 @@ def test_a_handoff_carries_the_token_it_was_sent_with(tmp_path: pathlib.Path, to
 def test_a_launch_refuses_a_bad_token_before_it_starts(
     tmp_path: pathlib.Path, token: object, error: type[Exception], with_forwards: bool
 ):
-    forwards = [TcpSocketHatch(8080, tmp_path / 'never-bound.sock')] if with_forwards else []
+    forwards = [TcpSocketHatch(8080, to_service(tmp_path / 'never-bound.sock'))] if with_forwards else []
     with Sandbox(SandboxProfile(), forwards=forwards) as sandbox, pytest.raises(error, match='launch token'):
         sandbox.start(['true'], launch_token=token)  # pyright: ignore[reportArgumentType]
 
@@ -305,11 +364,13 @@ def test_a_launch_refuses_a_bad_token_before_it_starts(
 @pytest.mark.parametrize(
     ('token', 'error'), [('launch-17', TypeError), (bytes(70000), ValueError)], ids=['str', 'huge']
 )
-def test_hand_over_refuses_a_bad_token_before_it_connects(
-    tmp_path: pathlib.Path, token: object, error: type[Exception]
-):
-    with socket.create_server(('127.0.0.1', 0)) as listener, pytest.raises(error, match='launch token'):
-        hand_over(tmp_path / 'never-bound.sock', 8080, listener, timeout=5, token=token)  # pyright: ignore[reportArgumentType]
+def test_a_handoff_with_a_bad_token_calls_no_handler_and_closes_the_listener(token: object, error: type[Exception]):
+    listener = socket.create_server(('127.0.0.1', 0))
+    called: list[Handoff] = []
+    with pytest.raises(error, match='launch token'), handing(called.append, listener, token, guest_port=8080):  # pyright: ignore[reportArgumentType]
+        pytest.fail('handed off with a bad token')
+    assert called == []
+    assert listener.fileno() == -1
 
 
 def test_a_handoff_split_over_two_messages_is_refused(tmp_path: pathlib.Path):
@@ -340,4 +401,10 @@ def test_a_stream_connection_cannot_reach_the_control_socket(tmp_path: pathlib.P
 )
 def test_a_handoff_refuses_a_bad_token(token: object, error: type[Exception]):
     with socket.socket() as listener, socket.socket() as control, pytest.raises(error, match='launch token'):
-        Handoff(8080, listener, control, token=token)  # pyright: ignore[reportArgumentType]
+        Handoff(listener, control, token, guest_port=8080)  # pyright: ignore[reportArgumentType]
+
+
+@pytest.mark.parametrize('hatch', [{}, {'name': 'repo', 'guest_port': 8080}], ids=['neither', 'both'])
+def test_a_handoff_is_for_one_hatch(hatch: dict[str, str | int]):
+    with socket.socket() as listener, socket.socket() as control, pytest.raises(ValueError, match='give one of them'):
+        Handoff(listener, control, **hatch)  # pyright: ignore[reportArgumentType]

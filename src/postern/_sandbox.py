@@ -467,10 +467,9 @@ _T = typing.TypeVar('_T')
 # milliseconds; one that fails first closes the channel, so this bounds only a
 # bwrap that hangs.
 _INFO_TIMEOUT_S = 30.0
-# How long postern-listen may take to open a launch's ports, and the handlers to
-# take all of them: each is a few syscalls, so these bound only a hung process.
+# How long postern-listen may take to open a launch's ports: a few syscalls each,
+# so this bounds only a hung process.
 _LISTEN_TIMEOUT_S = 10.0
-_HANDOFF_TIMEOUT_S = 10.0
 # What postern-listen sends at most, as its MAX_PORTS; and its status for a guest that has exited, as its EXIT_GONE.
 _MAX_FORWARDS = 64
 _LISTEN_GUEST_GONE = 3
@@ -868,19 +867,20 @@ def _forward_ports(
 
     Raises:
         IsolationError: If postern-listen fails.
-        ConnectionError: If a handler cannot be reached within the handoffs' shared deadline.
+        Exception: Whatever a handler raises, unchanged: a `handlers.to_service`
+            one raises ``ConnectionError`` for a service it cannot reach.
     """
     listeners = _open_ports(pid, pidfd, [f.guest_port for f in forwards], profile=profile)
     if listeners is None:
         return False
-    deadline = time.monotonic() + _HANDOFF_TIMEOUT_S
-    with contextlib.ExitStack() as owned:
-        for listener in listeners:
-            owned.enter_context(listener)
-        for each, listener in zip(forwards, listeners, strict=True):
-            remaining = max(0.001, deadline - time.monotonic())
-            control = handlers.hand_over(each.handler, each.guest_port, listener, timeout=remaining, token=token)
-            resources.callback(control.close)
+    unhanded = collections.deque(listeners)
+    try:
+        for each in forwards:
+            listener = unhanded.popleft()  # the handoff's from here, whatever its handler does
+            resources.enter_context(handlers.handing(each.handler, listener, token, guest_port=each.guest_port))
+    finally:
+        for listener in unhanded:
+            listener.close()
     return True
 
 

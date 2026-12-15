@@ -1,20 +1,37 @@
-"""The handler side of a TCP socket hatch: receive each launch's listener and serve it.
+"""Handlers: what serves a socket hatch's connections, and the handoff each launch gives one.
 
-A `postern.tcp.TcpSocketHatch` names a port in the guest and the *handler* that
-serves it: a host process the caller runs, listening on a Unix socket of its own
-(the handler's *control socket*). For each launch postern opens a listening TCP
-socket on that port inside the guest's network namespace, from the host, and hands
-it to the handler over the control socket. The handler accepts the guest's connections on
-it directly: no byte passes through postern or through a relay in the guest, and
-nothing of postern runs in the guest to serve the port.
+A `postern.tcp.TcpSocketHatch` is a TCP port on the guest's loopback and a
+`postern.unix.UnixSocketHatch` a Unix socket in the guest. Each names a *handler*:
+a callable that postern calls once per launch with that launch's `Handoff`, the
+listening socket the guest connects to. The handler decides where the
+connections are served. No byte passes through postern, and nothing of postern
+runs in the guest to serve the hatch.
+
+    handler(handoff) -> None
+
+A handler is called once bwrap has set the launch's sandbox up and before the
+guest's command starts, on the thread postern runs the launch on, so a launch
+that bwrap cannot set up calls none. It must return promptly: the guest's
+command waits for it. An exception from it fails the launch, unchanged. It must
+not ``os.fork()``.
+
+The handlers shipped here cover where a connection can be served:
+
+* `to_service` hands the listener to a long-lived service in another process,
+  over that service's control socket, where a `Receiver` takes it.
+
+Any other callable taking a `Handoff` is a handler too. One that keeps the
+handoff past its return must close it when the launch ends, which
+`Handoff.accept` and `Handoff.control` report; postern waits for nothing such a
+handler starts.
 
     import threading
 
     from postern import Sandbox
-    from postern.handlers import HandoffError, Receiver
+    from postern.handlers import HandoffError, Receiver, to_service
     from postern.tcp import TcpSocketHatch
 
-    # The handler, in a process of its own:
+    # The service, in a process of its own:
     with Receiver('/run/files/control.sock') as receiver:
         while True:
             try:
@@ -29,52 +46,53 @@ nothing of postern runs in the guest to serve the port.
                 ...                                         # an ordinary TCP connection
 
     # The controller:
-    sandbox = Sandbox(profile, forwards=[TcpSocketHatch(8080, '/run/files/control.sock')])
+    sandbox = Sandbox(profile, forwards=[TcpSocketHatch(8080, to_service('/run/files/control.sock'))])
     sandbox.run(['curl', 'http://127.0.0.1:8080/x'], launch_token=b'launch-17')   # handoff.token
 
-A handoff arrives once bwrap has set the launch's sandbox up and before the
-guest's command starts, so a launch that bwrap cannot set up sends none. The
-handler learns a launch has ended when postern closes that launch's control
+A service learns a launch has ended when postern closes that launch's control
 connection, which it does when the run is closed. A guest's namespace going away
-does not close a socket in it, so without that signal a handler would hold every
+does not close a socket in it, so without that signal a service would hold every
 launch's listener for good.
 
-`Handoff.accept` is for a handler with a thread per launch: it polls the listener
-and the control connection, and accepts from the listener once a connection waits
-there. A handler on an event loop uses neither: it registers `Handoff.listener`
-with its loop to accept connections, and `Handoff.control` to learn the launch
-has ended (postern closed it), then closes the handoff.
+`Handoff.accept` is for a thread per launch: it polls the listener and the
+control connection, and accepts from the listener once a connection waits there.
+An event loop uses neither: it registers `Handoff.listener` with its loop to
+accept connections, and `Handoff.control` to learn the launch has ended (postern
+closed it), then closes the handoff.
 
 Trust model
 -----------
-Every byte on an accepted connection is the guest's: the handler is a server for
-untrusted clients, and what it can reach is what the guest can reach. The listener
-is the capability. It lives in one launch's namespace, so only that launch's guest
-can connect to it, and connections from two launches arrive on two `Handoff`s.
+Every byte on an accepted connection is the guest's: whatever serves it is a
+server for untrusted clients, and what it can reach is what the guest can reach.
+The listener is the capability. It belongs to one launch, so only that launch's
+guest can connect to it, and connections from two launches arrive on two
+`Handoff`s.
 
 A `Handoff` says which launch a connection came from, not whose: it carries the
-guest port, and the token the caller gave the launch (``launch_token`` on
-`Sandbox.run` and the other launch methods; empty if it gave none). postern
-chooses nothing in it and checks nothing of its meaning, and anything that can
-reach the control socket can send any token. So a token names a launch for a handler that
-already trusts its control socket: one serving several launches at once can tell
-their listeners apart, or look the token up in what the caller registered with it
-before the launch. It is not a credential. One control socket grants the same
-authority to every launch pointed at it. Where launches differ in what they may
-reach (one session's files, say, and another's), give each scope a `Receiver` of
-its own, and the handler behind it only that scope's authority.
+hatch's name or guest port, and the token the caller gave the launch
+(``launch_token`` on `Sandbox.run` and the other launch methods; empty if it gave
+none). postern chooses nothing in it and checks nothing of its meaning, and
+anything that can reach a service's control socket can send any token. So a
+token names a launch for a handler that already trusts where its handoffs come
+from: one serving several launches at once can tell their listeners apart, or
+look the token up in what the caller registered with it before the launch. It is
+not a credential. One control socket grants the same authority to every launch
+pointed at it. Where launches differ in what they may reach (one session's
+files, say, and another's), give each scope a `Receiver` of its own, and the
+service behind it only that scope's authority.
 
-The control socket is the handler's own: postern connects to it, and anything else
-that can reach it can hand the handler listeners too. `Receiver` makes it mode
+A control socket is the service's own: postern connects to it, and anything else
+that can reach it can hand the service listeners too. `Receiver` makes it mode
 0600 by default, and its directory should admit only the controller.
 
-Each accepted connection is a descriptor in the handler's process, and the guest
-decides how many it opens. Bound the connections served per `Handoff`: a handler
-that runs out of descriptors waits, in `accept` and in `receive`, for some to free.
+Each accepted connection is a descriptor in the process that serves it, and the
+guest decides how many it opens. Bound the connections served per `Handoff`: a
+`Handoff.accept` or `Receiver.receive` that runs out of descriptors waits for
+some to free.
 
-The listener is dual-stack, so a guest connecting to 127.0.0.1 arrives as an IPv6
-socket from ``::ffff:127.0.0.1``. The peer address says nothing the listener does
-not: every connection on it is that launch's guest.
+A TCP listener is dual-stack, so a guest connecting to 127.0.0.1 arrives as an
+IPv6 socket from ``::ffff:127.0.0.1``. The peer address says nothing the listener
+does not: every connection on it is that launch's guest.
 """
 
 from __future__ import annotations
@@ -82,6 +100,7 @@ from __future__ import annotations
 import array
 import contextlib
 import errno
+import logging
 import os
 import select
 import socket
@@ -89,13 +108,22 @@ import struct
 import threading
 import time
 import typing
+from collections.abc import Callable, Generator
 
 from postern import _process
 
+log = logging.getLogger(__name__)
+
 MAX_TOKEN = 256
-# What postern sends on a control connection, as one message with the listener: this header (the guest port and the
-# token's length), then the token.
-_FRAME_HEADER = struct.Struct('>HH')
+# What `to_service` sends on a control connection, as one message with the listener: this header (the hatch's
+# kind, its guest port or 0, and the lengths of its name and of the token), then the name, then the token.
+_FRAME_HEADER = struct.Struct('>BHHH')
+_KIND_TCP = 1
+_KIND_UNIX = 2
+# A Unix socket hatch's name is a path component of a sockaddr_un.
+_MAX_NAME = 108
+# How long a service has to take a handoff `to_service` sends it.
+_SERVICE_TIMEOUT_S = 10.0
 # How long a control connection may take to deliver its handoff; postern sends it whole on connecting.
 _HANDOFF_TIMEOUT_S = 10.0
 # Linux's: a peer's shutdown(SHUT_WR), which a hang-up's POLLHUP does not report.
@@ -109,35 +137,53 @@ class HandoffError(Exception):
 
 
 class Handoff:
-    """One launch's listener for one TCP socket hatch, as its handler receives it.
+    """One launch's listener for one socket hatch, as its handler receives it.
 
     Use it as a context manager, or call :meth:`close`: it holds the listener and
-    the launch's control connection.
+    the launch's control connection. postern closes the one it gives a handler
+    when the launch ends; a service owns the one its `Receiver` returns.
 
     Attributes:
-        guest_port: The port the guest connects to.
+        name: A Unix socket hatch's name. None for a TCP socket hatch.
+        guest_port: The port the guest connects to on a TCP socket hatch. None
+            for a Unix socket hatch.
         token: The token the caller gave the launch, as it gave it; empty where it
-            gave none. Anything that can reach the control socket can send any
+            gave none. Anything that can reach a control socket can send any
             token: it names the launch for a handler, and proves nothing.
-        listener: The listening socket, in the guest's network namespace,
-            non-blocking. Readable when a guest connection waits to be accepted.
+        listener: The listening socket, non-blocking: a TCP one is in the guest's
+            network namespace. Readable when a guest connection waits to be
+            accepted.
         control: The launch's control connection. Readable, closed by postern,
             when the launch ends. An event loop watches it for that, and the listener
             for connections, in place of :meth:`accept`.
     """
 
-    def __init__(self, guest_port: int, listener: socket.socket, control: socket.socket, token: bytes = b'') -> None:
-        """Hold one launch's ``listener`` and ``control`` connection for ``guest_port``.
+    def __init__(
+        self,
+        listener: socket.socket,
+        control: socket.socket,
+        token: bytes = b'',
+        *,
+        name: str | None = None,
+        guest_port: int | None = None,
+    ) -> None:
+        """Hold one launch's ``listener`` and ``control`` connection for the hatch ``name`` or ``guest_port``.
 
         Raises:
             TypeError: If ``token`` is not bytes.
-            ValueError: If ``token`` is longer than `MAX_TOKEN`.
+            ValueError: If ``token`` is longer than `MAX_TOKEN`, or other than one
+                of ``name`` and ``guest_port`` is given.
         """
         check_token(token)
+        if (name is None) == (guest_port is None):
+            raise ValueError('a handoff is for a Unix socket hatch (name) or a TCP one (guest_port): give one of them')
+        self.name = name
         self.guest_port = guest_port
         self.token = token
         self.listener = listener
         self.control = control
+        # What a shipped handler started for the launch, ended in `handing` when the launch does.
+        self._endings = contextlib.ExitStack()
         # close() frees the descriptors only once no accept() is polling them, so none polls a reused number.
         self._lock = threading.Lock()
         self._waiting = 0
@@ -261,9 +307,9 @@ class Receiver:
 
         Raises:
             HandoffError: If a control connection did not carry exactly one
-                listening TCP socket and one whole frame of this format (guest
-                port and launch token) within a bounded time, or failed while it
-                was read. Only that connection is refused.
+                listening socket of its hatch's kind and one whole frame of this
+                format within a bounded time, or failed while it was read. Only
+                that connection is refused.
             OSError: If the receiver was closed, before or during the wait, or
                 cannot accept. Running out of descriptors is waited out, not raised.
         """
@@ -342,8 +388,8 @@ class Receiver:
 
 
 def _take(control: socket.socket) -> Handoff:
-    """Read one handoff from ``control``: a guest port, the launch's token and its listener."""
-    received, fds, cut = _process.recv_fds(control, _FRAME_HEADER.size + MAX_TOKEN, 1)
+    """Read one handoff from ``control``: the hatch it is for, the launch's token and its listener."""
+    received, fds, cut = _process.recv_fds(control, _FRAME_HEADER.size + _MAX_NAME + MAX_TOKEN, 1)
     try:
         parsed = None if len(fds) != 1 or cut or _more_queued(control) else _parse(received)
         if parsed is None:
@@ -352,31 +398,41 @@ def _take(control: socket.socket) -> Handoff:
         for fd in fds:
             os.close(fd)
         raise
-    port, token = parsed
+    name, port, token = parsed
     try:
         listener = socket.socket(fileno=fds[0])
     except OSError:
         os.close(fds[0])
         raise
+    families = (socket.AF_UNIX,) if port is None else (socket.AF_INET, socket.AF_INET6)
     if (
-        listener.family not in (socket.AF_INET, socket.AF_INET6)
+        listener.family not in families
         or listener.type != socket.SOCK_STREAM
         or listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) != 1
     ):
         listener.close()
-        raise ValueError('a handoff carried something other than a listening TCP socket')
+        kind = 'Unix' if port is None else 'TCP'
+        raise ValueError(f'a handoff for a {kind} socket hatch carried something other than a listening {kind} socket')
     listener.setblocking(False)
-    return Handoff(port, listener, control, token=token)
+    return Handoff(listener, control, token, name=name, guest_port=port)
 
 
-def _parse(message: bytes) -> tuple[int, bytes] | None:
-    """The guest port and token of a handoff ``message``, or None if it is not one of this format."""
+def _parse(message: bytes) -> tuple[str | None, int | None, bytes] | None:
+    """The hatch name or guest port, and the token, of a handoff ``message``; None if it is not one of this format."""
     if len(message) < _FRAME_HEADER.size:
         return None
-    port, length = _FRAME_HEADER.unpack_from(message)
-    if not 1 <= port <= 65535 or len(message) != _FRAME_HEADER.size + length:
+    kind, port, name_length, token_length = _FRAME_HEADER.unpack_from(message)
+    if len(message) != _FRAME_HEADER.size + name_length + token_length or token_length > MAX_TOKEN:
         return None
-    return port, message[_FRAME_HEADER.size :]
+    token = message[_FRAME_HEADER.size + name_length :]
+    if kind == _KIND_TCP and 1 <= port <= 65535 and not name_length:
+        return None, port, token
+    if kind == _KIND_UNIX and not port and 1 <= name_length <= _MAX_NAME:
+        try:
+            return message[_FRAME_HEADER.size :][:name_length].decode('ascii'), None, token
+        except UnicodeDecodeError:
+            return None
+    return None
 
 
 def check_token(token: bytes) -> None:
@@ -390,6 +446,20 @@ def check_token(token: bytes) -> None:
         raise TypeError(f'a launch token is bytes, got {type(token).__name__}')
     if len(token) > MAX_TOKEN:
         raise ValueError(f'a launch token is at most {MAX_TOKEN} bytes, got {len(token)}')
+
+
+def check_handler(hatch: str, handler: object) -> None:
+    """Raise unless ``handler`` is one a hatch of the class named ``hatch`` may be given: a callable.
+
+    Raises:
+        TypeError: If it is not callable. A path, which is how a service's control
+            socket is named, is made a handler by `to_service`.
+    """
+    if not callable(handler):
+        raise TypeError(
+            f'{hatch}.handler must be a callable taking a postern.handlers.Handoff, got {handler!r}; '
+            'for a service listening on a control socket, pass postern.handlers.to_service(path)'
+        )
 
 
 def _more_queued(control: socket.socket) -> bool:
@@ -406,46 +476,118 @@ def _more_queued(control: socket.socket) -> bool:
     return bool(control.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT))
 
 
-def hand_over(
-    handler: str | os.PathLike[str],
-    guest_port: int,
-    listener: socket.socket,
-    *,
-    timeout: float,
-    token: bytes = b'',
-) -> socket.socket:
-    """Send ``listener`` and the launch's ``token`` to the handler whose control socket is ``handler``.
+def _described(handoff: Handoff) -> str:
+    """The hatch ``handoff`` is for, as a log line or an error names it."""
+    if handoff.name is not None:
+        return f'Unix socket hatch {handoff.name}'
+    return f'TCP socket hatch {handoff.guest_port}'
 
-    The returned control connection is the launch's to close.
+
+@contextlib.contextmanager
+def handing(
+    handler: Callable[[Handoff], None],
+    listener: socket.socket,
+    token: bytes = b'',
+    *,
+    name: str | None = None,
+    guest_port: int | None = None,
+) -> Generator[None, None, None]:
+    """Give ``handler`` one launch's ``listener`` for the block, and end the handoff when the block is left.
+
+    How `postern.Sandbox` calls a handler, and how a test can call one with a
+    listener of its own. ``listener`` is closed with the handoff.
+
+    Leaving the block closes the control connection the `Handoff` watches, then
+    ends what a shipped handler started for the launch, which waits a bounded
+    time for it, then closes the handoff.
 
     Args:
-        handler: The control socket a `Receiver` listens on.
-        guest_port: The port ``listener`` serves in the guest, which the handoff carries.
-        listener: The listening socket to hand over.
-        timeout: Seconds the handler has to take it.
+        handler: Called with the launch's `Handoff` before the block is entered.
+            An exception from it passes through unchanged, once the handoff is
+            ended.
+        listener: A listening socket, which the handoff takes.
         token: The launch token, at most `MAX_TOKEN` bytes.
+        name: The Unix socket hatch ``listener`` is for.
+        guest_port: The TCP socket hatch ``listener`` is for; one of the two.
 
     Raises:
         TypeError: If ``token`` is not bytes.
-        ValueError: If ``token`` is longer than `MAX_TOKEN`.
-        ConnectionError: If the handler's control socket cannot be reached in
-            ``timeout`` seconds.
+        ValueError: If ``token`` is longer than `MAX_TOKEN`, or other than one of
+            ``name`` and ``guest_port`` is given.
     """
-    check_token(token)
-    message = _FRAME_HEADER.pack(guest_port, len(token)) + token
+    with contextlib.ExitStack() as owned:
+        owned.enter_context(listener)
+        ours, theirs = socket.socketpair()
+        owned.enter_context(theirs)
+        owned.enter_context(ours)
+        listener.setblocking(False)
+        handoff = Handoff(listener, theirs, token, name=name, guest_port=guest_port)
+        served = False
+        try:
+            handler(handoff)
+            served = True
+            log.info('%s serving', _described(handoff))
+            yield
+        finally:
+            ours.close()  # the control connection hangs up, which says the launch has ended
+            try:
+                handoff._endings.close()  # noqa: SLF001 — this module's own
+            finally:
+                handoff.close()
+            if served:
+                log.info('%s stopped', _described(handoff))
+
+
+def to_service(path: str | os.PathLike[str], *, timeout: float = _SERVICE_TIMEOUT_S) -> Callable[[Handoff], None]:
+    """A handler that hands each launch's listener to the service whose control socket is ``path``.
+
+    The service, a process of its own, takes each with a `Receiver` listening at
+    ``path`` and accepts the guest's connections itself. postern keeps the
+    launch's control connection to it open until the launch ends, and holds no
+    listener meanwhile.
+
+    Args:
+        path: The control socket a `Receiver` listens on.
+        timeout: Seconds the service has to take a connection on it, which fails
+            the launch with ``ConnectionError`` when it does not.
+
+    Returns:
+        The handler, for `postern.tcp.TcpSocketHatch` or
+        `postern.unix.UnixSocketHatch`.
+    """
+    service = os.fspath(path)
+
+    def handler(handoff: Handoff) -> None:
+        control = _send(service, handoff, timeout)
+        handoff._endings.callback(control.close)  # noqa: SLF001 — this module's own
+        handoff.close()  # the service holds the listener now
+
+    return handler
+
+
+def _send(service: str, handoff: Handoff, timeout: float) -> socket.socket:
+    """Send ``handoff``'s listener, hatch and token to the `Receiver` at ``service``.
+
+    Returns:
+        The launch's control connection to the service, the caller's to close.
+
+    Raises:
+        ConnectionError: If the control socket cannot be reached in ``timeout`` seconds.
+    """
+    name = b'' if handoff.name is None else handoff.name.encode('ascii')
+    kind = _KIND_TCP if handoff.name is None else _KIND_UNIX
+    message = _FRAME_HEADER.pack(kind, handoff.guest_port or 0, len(name), len(handoff.token)) + name + handoff.token
     control = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     try:
         control.settimeout(timeout)
         try:
-            control.connect(os.fspath(handler))
+            control.connect(service)
             control.sendmsg(  # one seqpacket message: sent whole or not at all
                 [message],
-                [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', [listener.fileno()]))],
+                [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array('i', [handoff.listener.fileno()]))],
             )
         except OSError as exc:
-            raise ConnectionError(
-                f'TCP socket hatch {guest_port}: cannot hand the listener to {os.fspath(handler)!r}: {exc}'
-            ) from exc
+            raise ConnectionError(f'{_described(handoff)}: cannot hand the listener to {service!r}: {exc}') from exc
         control.settimeout(None)
     except BaseException:
         control.close()
