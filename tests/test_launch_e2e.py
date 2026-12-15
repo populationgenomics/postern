@@ -201,8 +201,7 @@ def test_a_launch_from_a_controller_with_no_stdio_still_wires_the_guest(tmp_path
 @requires_root
 @pytest.mark.usefixtures('reachable_init')
 def test_host_uid_runs_bwrap_at_that_uid_with_no_groups():
-    sandbox = Sandbox(SandboxProfile(host_uid=65534, host_gid=65533))
-    with sandbox.start_bash('sleep 30') as process:
+    with Sandbox(SandboxProfile(host_uid=65534, host_gid=65533)) as sandbox, sandbox.start_bash('sleep 30') as process:
         status = dict(
             line.split(':', 1) for line in pathlib.Path(f'/proc/{process.pid}/status').read_text().splitlines()
         )

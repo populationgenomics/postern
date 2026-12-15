@@ -87,10 +87,11 @@ def test_bwrap_credentials_opt_in_when_root():
     assert creds == ['--uid', '100000']  # no gid to drop to
 
 
-def test_bwrap_credentials_refuse_a_drop_when_not_root():
-    # Only root can setuid, and bwrap at the controller's own uid is not what the profile asks for.
-    with pytest.raises(IsolationError, match='host_uid=65534 needs a root controller'):
-        bwrap_credentials(SandboxProfile(host_uid=65534), euid=1000)
+@pytest.mark.parametrize('host_uid', [65534, 1000], ids=['another-uid', 'its-own-uid'])
+def test_bwrap_credentials_refuse_a_drop_when_not_root(host_uid):
+    # The drop sets the gid and clears the groups too, which only root can do, even at its own uid.
+    with pytest.raises(IsolationError, match=f'host_uid={host_uid} needs a root controller'):
+        bwrap_credentials(SandboxProfile(host_uid=host_uid), euid=1000)
 
 
 def test_a_sandbox_whose_controller_cannot_apply_host_uid_is_refused_when_built(monkeypatch):
