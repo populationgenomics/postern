@@ -142,7 +142,8 @@ def test_an_init_whose_hold_the_host_closes_unanswered_never_starts_the_command(
     hold, inits_end = socket.socketpair()
     with hold, inits_end:
         # The command is the init's own --version: it needs nothing else in the sandbox, and prints if it runs.
-        argv = ['bwrap', '--ro-bind', str(_sandbox._PACKAGED_INIT), '/init', '/init']
+        # --unshare-user: a root bwrap without CAP_SYS_ADMIN cannot make its mount namespace outside one.
+        argv = ['bwrap', '--unshare-user', '--ro-bind', str(_sandbox._PACKAGED_INIT), '/init', '/init']
         argv += ['--hold', str(inits_end.fileno()), '--', '/init', '--version']
         with subprocess.Popen(
             argv, pass_fds=[inits_end.fileno()], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
