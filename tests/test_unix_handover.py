@@ -68,7 +68,7 @@ sys.stdout.flush()
 ]
 
 
-def _report(serve, tweak, *, argv=None) -> dict:
+def _report(serve, tweak, *, argv=None):
     """Run a child through a hatch and return what it saw of its own stdio."""
 
     def choose(stream: Stream) -> Process:

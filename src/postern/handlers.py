@@ -127,7 +127,7 @@ import subprocess
 import threading
 import time
 import typing
-from collections.abc import Callable, Generator, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 
 from postern import _log, _process, _stdio, _threads
 
@@ -896,7 +896,7 @@ def to_stdio(
     argv: Sequence[str],
     *,
     cwd: str | os.PathLike[str] | None = None,
-    env: dict[str, str] | None = None,
+    env: Mapping[str, str] | None = None,
     stderr: int | None = subprocess.DEVNULL,
     max_conns: int = _DEFAULT_MAX_CONNS,
     grace: float = _stdio.DEFAULT_GRACE,

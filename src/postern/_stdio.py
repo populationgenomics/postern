@@ -107,7 +107,7 @@ import socket
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 
 from postern import _log
 
@@ -248,7 +248,7 @@ class Process:
 
     argv: Sequence[str] | None = None
     cwd: str | os.PathLike[str] | None = None
-    env: dict[str, str] | None = None
+    env: Mapping[str, str] | None = None
     stderr: int | None = subprocess.DEVNULL
 
     # Set when this verdict is attached to a connection, or up front by
