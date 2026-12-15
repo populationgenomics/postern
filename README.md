@@ -320,7 +320,9 @@ threads may `os.fork()`.
 5 seconds for the servicer methods still running to return, so a closed launch
 has nothing of its own left running. A method that outlives the wait is logged
 at `WARNING` and returns on its thread whenever it does. A method that closes its
-own launch is not waited for by itself.
+own launch is not waited for by itself, whether or not another thread is already
+closing it: a second `close()` returns once the run is stopped, and leaves
+releasing the hatches to the first.
 
 **The socket.** Each launch's socket is bound in a directory made for that launch
 under `TMPDIR`, which only the controller can enter (mode 0700). The socket is

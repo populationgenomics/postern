@@ -13,6 +13,7 @@ on the host, which the default profile binds read-only into the guest.
 from __future__ import annotations
 
 import errno
+import logging
 import os
 import pathlib
 import shutil
@@ -222,6 +223,46 @@ def test_a_handler_in_the_controller_serves_each_launch_its_own_socket_with_its_
         'STREAM two heard ping from the guest',
     ]
     assert _launch_threads() == [], 'a closed launch leaves none of its threads running'
+
+
+_HOLDING_GUEST = """
+import os, socket, time
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.connect(os.environ['POSTERN_HATCH_ECHO'])
+sock.sendall(b'x')
+time.sleep(60)
+"""
+
+
+def test_a_function_that_stops_and_closes_its_launch_while_another_thread_closes_it_is_not_held_up(caplog):
+    serving = threading.Event()
+    launched = []
+    took = []
+
+    def handle(connection, _token):
+        connection.recv(1)
+        serving.set()
+        connection.recv(1)  # end-of-stream: the launch is being closed, and its guest is stopped
+        began = time.monotonic()
+        launched[0].terminate()
+        launched[0].kill()
+        launched[0].close()
+        took.append(time.monotonic() - began)
+
+    with Sandbox(SandboxProfile(), hatch=UnixSocketHatch('echo', on_thread(handle))) as sandbox:
+        process = sandbox.start_python(_HOLDING_GUEST)
+        launched.append(process)
+        try:
+            assert serving.wait(30), 'the guest never reached the hatch'
+        finally:
+            with caplog.at_level(logging.WARNING, logger='postern.handlers'):
+                began = time.monotonic()
+                process.close()
+                closing = time.monotonic() - began
+    assert took, 'the function did not return before the close did'
+    assert took[0] < 2, 'the function waited for the close that was waiting for it'
+    assert closing < 4
+    assert caplog.records == []
 
 
 def test_a_handler_is_called_once_the_sandbox_is_set_up_and_before_the_command_starts():
