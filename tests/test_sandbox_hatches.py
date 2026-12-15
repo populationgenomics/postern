@@ -15,7 +15,7 @@ import tempfile
 
 import pytest
 
-from postern import Sandbox
+from postern import IsolationError, Sandbox, SandboxProfile
 from postern._sandbox import _GUEST_SOCK, GUEST_CONNECT, guest_env_var, guest_socket_path
 from postern.tcp import TcpSocketHatch
 from postern.unix import UnixSocketHatch
@@ -247,6 +247,16 @@ def test_a_unix_socket_hatch_is_listening_before_its_handler_is_called():
         with socket.socket(socket.AF_UNIX) as guest:
             guest.connect(sockets[0][1])  # waits in the backlog until a handler accepts it
     assert pending.listener.fileno() == -1, 'a launch that ends before the handoff closes the listener it bound'
+
+
+def test_a_host_uid_set_after_the_sandbox_was_built_is_refused_before_a_socket_is_made_over_to_it(monkeypatch):
+    profile = SandboxProfile()
+    with Sandbox(profile, hatch=UnixSocketHatch('repo', _never_called)) as sandbox, contextlib.ExitStack() as launch:
+        profile.host_uid = 65534
+        monkeypatch.setattr(os, 'geteuid', lambda: 1000)
+        monkeypatch.setattr(tempfile, 'mkdtemp', lambda **_options: pytest.fail('a socket directory was made'))
+        with pytest.raises(IsolationError, match='host_uid=65534 needs a root controller'):
+            sandbox._serve_hatches(launch, b'')
 
 
 def test_handoffs_are_made_in_the_order_of_the_hatches():

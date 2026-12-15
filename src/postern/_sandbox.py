@@ -1292,10 +1292,14 @@ class Sandbox:
             order of the hatches.
 
         Raises:
+            IsolationError: If the profile's ``host_uid`` is set and the controller
+                is not root, as when it was set after the sandbox was built.
             OSError: If a socket's path in the launch's directory would not fit in
                 a ``sockaddr_un``, as under a deep ``TMPDIR``.
         """
-        drop_to = self._profile.host_uid  # set only under a root controller, whose bwrap then runs at it
+        # For its raise, before a socket is made over to a uid this controller cannot run bwrap at.
+        bwrap_credentials(self._profile, os.geteuid())
+        drop_to = self._profile.host_uid
         directory: str | None = None
         sockets: list[tuple[_BoundHatch, str]] = []
         handoffs: list[_Pending] = []
