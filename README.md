@@ -93,7 +93,7 @@ Everything above is a bwrap flag, so every entrypoint gets it. The rlimits and t
 init role are not flags: they come from the guest's **init**, which postern binds in
 and makes the entrypoint for **every** run.
 
-The init is a small static C program (`_init.c`, ~190 lines) that the Linux wheels
+The init is a small static C program (`_init.c`, ~230 lines) that the Linux wheels
 carry, built for the wheel's architecture and stamped with its version; a profile
 uses it with no configuration. It needs nothing from the guest's rootfs, so the only
 things that need a Python interpreter in the sandbox are `run_python` and the stream
