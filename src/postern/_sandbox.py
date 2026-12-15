@@ -265,9 +265,7 @@ class SandboxProfile:
             being static, it needs nothing from ``rootfs``. It is only ever
             executed inside the sandbox, never on the host. Must be absolute.
             :meth:`Sandbox.verify` refuses one built from a different postern
-            version. With ``forwards`` it must implement ``--hold``, as one built
-            from this version does: only the init keeps the command from starting
-            before the ports are handed over.
+            version.
     """
 
     workspace: pathlib.Path | None = None

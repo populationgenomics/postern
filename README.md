@@ -148,13 +148,6 @@ the sandbox: postern never executes the init on the host, which runs only its ow
 launcher and bwrap. `init=` must be an absolute path. Either way postern binds the
 init in at `/run/postern/init`.
 
-With [port forwards](#port-forwards), the init is the only thing that keeps the
-command from starting before each port is handed over (`--hold`), so `init=` must
-name an init built from this postern. One built before `--hold` existed rejects
-the flag, and the run ends with status 2 and its usage error without running the
-command; a program that ignored the flag would start the command before the
-hand-over.
-
 ### How bwrap is started
 
 A worker is usually a threaded server, and starting a child from a threaded
