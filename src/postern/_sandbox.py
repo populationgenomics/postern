@@ -752,6 +752,8 @@ def _spawn(
             with ``forwards``, bwrap neither starts the init nor fails in time.
         ChildProcessError: If something else in this process reaped bwrap.
         ConnectionError: If a forward's handler cannot be reached.
+        OSError: If the info pipe or, with ``forwards``, the hold socket cannot be made.
+        RuntimeError: If ``cmd[0]`` is not on the launch's ``PATH``.
     """
     _require_init_control()
     _require_spawn_without_fork()
