@@ -980,7 +980,6 @@ __all__ = [
     'Process',
     'Receiver',
     'Stream',
-    'check_handler',
     'check_token',
     'handing',
     'on_thread',
