@@ -155,6 +155,14 @@ def test_closing_the_receiver_removes_its_socket(tmp_path: pathlib.Path):
     assert not path.exists()
 
 
+def test_closing_a_receiver_whose_socket_file_is_already_gone_still_closes_its_socket(tmp_path: pathlib.Path):
+    path = tmp_path / 'h.sock'
+    receiver = Receiver(path)
+    path.unlink()
+    receiver.close()
+    assert receiver._socket.fileno() == -1
+
+
 def _receive_in_a_thread(receiver: Receiver) -> tuple[threading.Thread, list[BaseException]]:
     raised: list[BaseException] = []
 

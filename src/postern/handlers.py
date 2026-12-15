@@ -421,9 +421,12 @@ class Receiver:
                 with contextlib.suppress(OSError):
                     sock.shutdown(socket.SHUT_RDWR)
             release = not self._waiting
-        os.unlink(self.path)
-        if release:
-            self._socket.close()
+        try:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(self.path)
+        finally:
+            if release:
+                self._socket.close()
 
     def __enter__(self) -> typing.Self:
         return self
