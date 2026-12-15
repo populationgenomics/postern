@@ -3,7 +3,7 @@
 A `GrpcHatch` serves host-provided `grpc` servicers over the sandbox's Unix
 domain socket, gated by a method allowlist — only the exact
 ``/package.Service/Method`` names you list are reachable; anything else is
-`PERMISSION_DENIED`. The servicer runs in the trusted host process; the guest
+`PERMISSION_DENIED`. The servicer runs in the controller; the guest
 calls it with the generated stub over ``unix:$POSTERN_HATCH``.
 
 Requires the ``grpc`` extra (``pip install 'postern[grpc]'``). ``import

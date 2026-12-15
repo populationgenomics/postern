@@ -187,7 +187,7 @@ int main(int argc, char **argv) {
         hold(hold_fd);
     }
 
-    /* Best-effort: --clearenv already keeps the worker's environment out, so a
+    /* Best-effort: --clearenv already keeps the controller's environment out, so a
      * failure here costs a layer of defence rather than a secret. */
     prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
 

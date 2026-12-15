@@ -27,7 +27,7 @@ nothing of postern runs in the guest to serve the port.
             while (conn := handoff.accept()) is not None:   # None once the launch ends
                 ...                                         # an ordinary TCP connection
 
-    # The worker:
+    # The controller:
     sandbox = Sandbox(profile, forwards=[PortForward(8080, '/run/files/control.sock')])
     sandbox.run(['curl', 'http://127.0.0.1:8080/x'], launch_token=b'launch-17')   # handoff.token
 
@@ -65,7 +65,7 @@ its own, and the handler behind it only that scope's authority.
 
 The control socket is the handler's own: postern connects to it, and anything else
 that can reach it can hand the handler listeners too. `Receiver` makes it mode
-0600 by default, and its directory should admit only the worker.
+0600 by default, and its directory should admit only the controller.
 
 Each accepted connection is a descriptor in the handler's process, and the guest
 decides how many it opens. Bound the connections served per `Handoff`: a handler
@@ -252,7 +252,7 @@ class Receiver:
     An ``AF_UNIX`` ``SOCK_SEQPACKET`` socket, so a handoff arrives as one message,
     whole or not at all; a stream connection is refused. Binds ``path`` on
     construction and sets its ``mode``, 0600 by default: postern connects as the
-    worker, so widen it only for a worker at another uid. The directory it lies in
+    controller, so widen it only for a controller at another uid. The directory it lies in
     decides who may reach it as well. Use it as a context manager, or call
     :meth:`close`, which also removes the socket file.
     """

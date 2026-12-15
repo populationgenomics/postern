@@ -1,14 +1,14 @@
 /*
- * postern-launch: the host-side step between the worker and bwrap.
+ * postern-launch: the host-side step between the controller and bwrap.
  *
- * The worker starts this with posix_spawn, never fork: a fork runs every
- * pthread_atfork handler the worker's libraries registered, and a handler that
+ * The controller starts this with posix_spawn, never fork: a fork runs every
+ * pthread_atfork handler the controller's libraries registered, and a handler that
  * starts threads in the child (gRPC's does) can abort it before the exec. What
  * fork was needed for, this does after the exec instead, in a process that is
  * single-threaded and runs nothing but this file:
  *
  *   - close every descriptor from --close-from up, so bwrap and the guest
- *     inherit only the ones the worker put below it (stdio, the --info-fd pipe,
+ *     inherit only the ones the controller put below it (stdio, the --info-fd pipe,
  *     the seccomp filter and, with port forwards, the init's --hold socket),
  *     whatever a library left without O_CLOEXEC;
  *   - with --uid, drop to that non-root uid, and to --gid, with no supplementary groups,
@@ -17,11 +17,11 @@
  *
  * A failure exits 125 before bwrap runs, with the reason on stderr and, given
  * --error-fd, as {"postern-launch": "reason"} on that descriptor: the --info-fd
- * pipe, where the worker waits for bwrap's report and so can raise rather than
+ * pipe, where the controller waits for bwrap's report and so can raise rather than
  * mistake the failure for the command's own status.
  *
  * Ids are numbers only: resolving a name would have static glibc dlopen the
- * host's NSS modules. The signal mask is left alone: it carries the worker's
+ * host's NSS modules. The signal mask is left alone: it carries the controller's
  * blocked SIGTERM through bwrap to the guest init.
  *
  * Usage:

@@ -471,7 +471,7 @@ def test_an_init_proc_cannot_vouch_for_fails_closed(sandbox, monkeypatch):
 
 @pytest.mark.skipif(shutil.which('unshare') is None, reason='requires unshare(1)')
 def test_a_proc_from_another_pid_namespace_fails_closed(tmp_path, child_prelude):
-    # The worker in a pid namespace of its own, still seeing its parent's /proc.
+    # The controller in a pid namespace of its own, still seeing its parent's /proc.
     marker = tmp_path / 'marker'
     script = child_prelude + (
         'import sys\n'
@@ -481,14 +481,14 @@ def test_a_proc_from_another_pid_namespace_fails_closed(tmp_path, child_prelude)
         'except IsolationError as exc:\n'
         '    sys.exit(f"refused: {exc}")\n'
     )
-    worker = subprocess.run(
+    controller = subprocess.run(
         ['unshare', '--user', '--map-root-user', '--pid', '--fork', sys.executable, '-c', script],
         capture_output=True,
         text=True,
         check=False,
     )
-    assert worker.returncode == 1, worker.stderr
-    assert "refused: /proc does not belong to this process's pid namespace" in worker.stderr
+    assert controller.returncode == 1, controller.stderr
+    assert "refused: /proc does not belong to this process's pid namespace" in controller.stderr
     time.sleep(1.0)
     assert not marker.exists()
 

@@ -103,7 +103,7 @@ def test_bwrap_credentials_ignored_when_not_root():
     ],
 )
 def test_sandbox_refuses_a_uid_drop_that_would_not_drop(ids):
-    # At construction, at any euid: a root worker's launch would otherwise fail inside the launcher.
+    # At construction, at any euid: a root controller's launch would otherwise fail inside the launcher.
     with pytest.raises(ValueError, match='host_uid'):
         Sandbox(SandboxProfile(**ids))
 

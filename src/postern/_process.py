@@ -220,7 +220,7 @@ class Launch:
                 # A descriptor of this waiter's own: another may reap and close _exit_fd meanwhile.
                 watch = os.dup(typing.cast('int', self._exit_fd))
             try:
-                # poll, not select: a busy worker's descriptors run past select's 1024.
+                # poll, not select: a busy controller's descriptors run past select's 1024.
                 poller = select.poll()
                 poller.register(watch, select.POLLIN)
                 remaining = None if deadline is None else max(0.0, deadline - time.monotonic())

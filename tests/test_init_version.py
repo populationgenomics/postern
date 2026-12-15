@@ -25,7 +25,7 @@ def _fake_init(tmp_path: pathlib.Path, version: str, *, marker: pathlib.Path | N
 
 
 def test_a_relative_init_path_is_refused():
-    # Relative, the file bound in as PID 1 would depend on the worker's cwd.
+    # Relative, the file bound in as PID 1 would depend on the controller's cwd.
     with pytest.raises(ValueError, match='must be an absolute path'):
         Sandbox(SandboxProfile(init='postern-init'))
 

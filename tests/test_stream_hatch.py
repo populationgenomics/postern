@@ -118,7 +118,7 @@ def test_large_payload_streams_without_a_ceiling():
 
 def test_subprocess_environment_is_scrubbed_not_inherited(monkeypatch):
     # The subprocess is the thing chewing on guest bytes, so it must not inherit
-    # the trusted worker's environment (where the secrets the hatch exists to
+    # the trusted controller's environment (where the secrets the hatch exists to
     # withhold live). PATH survives so a bare argv still resolves.
     monkeypatch.setenv('POSTERN_TEST_SECRET', 'do-not-leak')
     with _serving(StreamHatch(splice_subprocess(['env']))) as hatch:

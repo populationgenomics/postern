@@ -175,7 +175,7 @@ def available() -> bool:
 class IsolationError(RuntimeError):
     """A load-bearing control cannot be enforced here.
 
-    Raised by :meth:`Sandbox.verify`, so a worker can refuse to serve rather than
+    Raised by :meth:`Sandbox.verify`, so a controller can refuse to serve rather than
     run untrusted code with weaker isolation than intended; by a launch with no
     guest init or launcher, whose launcher fails before bwrap runs, or on a glibc
     whose ``posix_spawn`` forks; by a launch that could not hold the guest's
@@ -218,8 +218,8 @@ class SandboxProfile:
         seccomp: Load the syscall denylist.
         cgroup_namespace: Unshare the cgroup namespace. ``True`` (default)
             requires it: a kernel that cannot provide one is a launch failure.
-            ``False`` leaves the guest in the worker's and never attempts one, for
-            a kernel that has none to give. The guest then reads the worker's
+            ``False`` leaves the guest in the controller's and never attempts one, for
+            a kernel that has none to give. The guest then reads the controller's
             cgroup path in ``/proc/self/cgroup``, and gains no reach over cgroups:
             it has no cgroupfs to write, since a launch refuses to bind one in
             writable whatever this is set to.
@@ -232,14 +232,14 @@ class SandboxProfile:
             the real bound.
         guest_uid: uid the guest runs as (``--uid``). Defaults to ``65534``
             (nobody), so the guest holds no capabilities inside its user namespace
-            and a root host still drops to a non-root real uid if the user
+            and a root controller still drops to a non-root real uid if the user
             namespace fails to materialise. A caller-owned ``workspace`` is
             chmod'd sticky world-writable (``0o1777``) at launch so the non-root
             guest can write it while the sticky bit stops it replacing files it
             does not own. ``None`` runs the guest as uid 0 inside the userns.
         guest_gid: gid the guest runs as (``--gid``). Defaults to ``65534``.
             ``None`` leaves the gid unset.
-        host_uid: The *real* uid bwrap itself runs as when the worker started as
+        host_uid: The *real* uid bwrap itself runs as when the controller started as
             root. bwrap maps the guest's ``--uid`` onto its own real uid, so a root
             bwrap gives the guest kernel uid 0, which owns root's files by DAC;
             setting this makes the guest's kernel uid own none of them. Any uid
@@ -309,10 +309,10 @@ def bwrap_env() -> dict[str, str]:
 
     ``--clearenv``/``--setenv`` define the *guest's* environment and do not touch
     bwrap's own process image. bwrap runs at the guest's uid (``--uid`` applies to
-    it too), so any secret it inherited from the worker is a same-uid environ read
+    it too), so any secret it inherited from the controller is a same-uid environ read
     away for a guest that can see bwrap's ``/proc`` entry. ``--as-pid-1`` keeps
     bwrap out of the guest's PID namespace; scrubbing here means that is not the
-    only thing standing between the worker's environment and the guest. Only
+    only thing standing between the controller's environment and the guest. Only
     ``PATH`` survives, so a bare ``bwrap`` still resolves.
     """
     return {'PATH': os.environ.get('PATH', '/usr/local/bin:/usr/bin:/bin')}
@@ -328,7 +328,7 @@ def bwrap_credentials(profile: SandboxProfile, euid: int) -> list[str]:
 
     Args:
         profile: The profile whose ``host_uid``/``host_gid`` decide the drop.
-        euid: The worker's effective uid; a drop is only possible from 0.
+        euid: The controller's effective uid; a drop is only possible from 0.
 
     Returns:
         ``--uid``, and ``--gid`` when there is one, or ``[]`` for no drop. Empty
@@ -552,7 +552,7 @@ class _Spawner:
 
 
 # Process-wide, not per Sandbox: the thread must outlive every guest it launched,
-# and the only lifetime that does so is the worker process's.
+# and the only lifetime that does so is the controller process's.
 _spawner = _Spawner()
 
 
@@ -994,7 +994,7 @@ def _cgroupfs_bound_with(source: str, mounts: collections.abc.Iterable[tuple[str
 
 
 def _check_host_ids(profile: SandboxProfile) -> None:
-    """Raise unless ``profile``'s uid drop names a non-root uid and a valid gid, whatever the worker's euid.
+    """Raise unless ``profile``'s uid drop names a non-root uid and a valid gid, whatever the controller's euid.
 
     Raises:
         ValueError: If ``host_uid`` is set and not in 1 to 4294967294, or the gid it
@@ -1013,7 +1013,7 @@ def _check_host_ids(profile: SandboxProfile) -> None:
 def _launcher_path() -> str:
     """The packaged ``postern-launch``.
 
-    Never a configurable path, unlike the init: it runs on the host as the worker,
+    Never a configurable path, unlike the init: it runs on the host as the controller,
     root included, so a path a deployer named would hand that to whoever could
     replace the file.
 
@@ -1131,7 +1131,7 @@ class Sandbox:
             self._hatches = [typing.cast('Hatch', hatch)]
         self._check_hatches()
         self._forwards = _checked_forwards(forwards)
-        # Absolute, so the file bound in as PID 1 cannot depend on the worker's cwd.
+        # Absolute, so the file bound in as PID 1 cannot depend on the controller's cwd.
         if self._profile.init is not None and not os.path.isabs(self._profile.init):
             raise ValueError(f'SandboxProfile.init must be an absolute path, got {os.fspath(self._profile.init)!r}')
         _check_host_ids(self._profile)
@@ -1547,8 +1547,8 @@ class Sandbox:
         # The init itself, inside the sandbox: it needs nothing from the rootfs (a
         # rootfs need not carry Python), and the init is never executed on the host,
         # which runs only postern's own launcher and bwrap. Running a deployer-supplied
-        # binary here, as the worker and with its environment, would hand anything
-        # that could swap that file the worker's privileges.
+        # binary here, as the controller and with its environment, would hand anything
+        # that could swap that file the controller's privileges.
         result = self.run([_GUEST_INIT, '--version'], timeout=timeout)
         if not result.ok:
             raise IsolationError(f'sandbox failed to launch: {result.stderr.strip() or result.returncode}')

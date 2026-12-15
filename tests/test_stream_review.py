@@ -257,7 +257,7 @@ def test_process_contract_rejection_reaps_the_group() -> None:
 
 
 def test_transient_accept_errors_do_not_retire_the_hatch(monkeypatch: pytest.MonkeyPatch) -> None:
-    """EMFILE from the embedding worker must not leave the hatch permanently deaf.
+    """EMFILE from the controller must not leave the hatch permanently deaf.
 
     Returning from the accept loop leaves ``_started`` true and ``_srv`` live, so
     ``start()`` short-circuits for ever and dials pile up in the backlog with no

@@ -394,14 +394,14 @@ def reachable_binaries(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
 
 
 # Run in a child whose bounding set lacks CAP_SYS_PTRACE, as in a default container:
-# root keeps it otherwise, and with it the worker could open the namespace itself.
-_NO_PTRACE_WORKER = """
+# root keeps it otherwise, and with it the controller could open the namespace itself.
+_NO_PTRACE_CONTROLLER = """
 import os, sys, threading
 from postern import Sandbox, SandboxProfile, _sandbox
 from postern.forward import PortForward, Receiver
 _sandbox._PACKAGED_LISTEN = _sandbox._PACKAGED_LISTEN.__class__(sys.argv[2])
 effective = int([l for l in open('/proc/self/status') if l.startswith('CapEff')][0].split()[1], 16)
-assert not effective >> 19 & 1, 'the worker still holds CAP_SYS_PTRACE'
+assert not effective >> 19 & 1, 'the controller still holds CAP_SYS_PTRACE'
 with Receiver(sys.argv[3]) as receiver:
     def serve():
         with receiver.receive() as handoff:
@@ -418,7 +418,7 @@ print(result.returncode, result.stdout.strip(), result.stderr.strip()[-300:])
 
 @requires_root
 @pytest.mark.skipif(shutil.which('setpriv') is None, reason='needs setpriv to drop CAP_SYS_PTRACE')
-def test_a_root_worker_dropping_to_host_uid_needs_no_ptrace_capability(child_prelude, reachable_binaries, tmp_path):
+def test_a_root_controller_dropping_to_host_uid_needs_no_ptrace_capability(child_prelude, reachable_binaries, tmp_path):
     listen = str(_sandbox._PACKAGED_LISTEN)
     child = subprocess.run(
         [
@@ -426,7 +426,7 @@ def test_a_root_worker_dropping_to_host_uid_needs_no_ptrace_capability(child_pre
             '--bounding-set=-sys_ptrace',
             sys.executable,
             '-c',
-            child_prelude + _NO_PTRACE_WORKER,
+            child_prelude + _NO_PTRACE_CONTROLLER,
             reachable_binaries,
             listen,
             str(tmp_path / 'h.sock'),
