@@ -4,14 +4,17 @@ Uses raw generic handlers (no generated stubs) so it runs anywhere grpcio is
 installed; no bubblewrap needed (this exercises the hatch's server, not the sandbox).
 """
 
+import logging
 import os
 import shutil
 import socket
 import tempfile
+import threading
 
 import grpc
 import pytest
 
+import postern.grpc
 from postern.grpc import GrpcHatch
 
 _ALLOWED = '/svc.Echo/Allowed'
@@ -97,14 +100,19 @@ def test_the_listener_is_down_and_its_socket_gone_once_serving_ends(launch_dir):
     hatch = GrpcHatch(allowlist={_ALLOWED})
     hatch.add_servicer(_register, _echo)
     path = os.path.join(launch_dir, 'hatch.sock')
+    # A second name for the socket, as the guest's bind mount is: it outlives the unlink, so only a listener that
+    # is down refuses a connection made through it.
+    held = os.path.join(launch_dir, 'held.sock')
     with hatch.serving(path, b''):
-        assert os.path.exists(path)
-    assert os.listdir(launch_dir) == []
-    with socket.socket(socket.AF_UNIX) as probe, pytest.raises(FileNotFoundError):
-        probe.connect(path)
+        os.link(path, held)
+        with socket.socket(socket.AF_UNIX) as probe:
+            probe.connect(held)
+    assert os.listdir(launch_dir) == ['held.sock']
+    with socket.socket(socket.AF_UNIX) as probe, pytest.raises(ConnectionRefusedError):
+        probe.connect(held)
 
 
-def test_a_factory_that_raises_fails_the_launch_unchanged_and_leaves_no_socket(launch_dir):
+def test_a_factory_that_raises_fails_the_launch_unchanged_and_leaves_no_socket(launch_dir, caplog):
     class RefusedError(Exception):
         pass
 
@@ -115,11 +123,13 @@ def test_a_factory_that_raises_fails_the_launch_unchanged_and_leaves_no_socket(l
     hatch.add_servicer(_register, _echo)
     hatch.add_servicer_factory(_register, factory)
     with (
+        caplog.at_level(logging.INFO, logger='postern.grpc'),
         pytest.raises(RefusedError, match='no servicer for this launch'),
         hatch.serving(os.path.join(launch_dir, 'hatch.sock'), b''),
     ):
         pytest.fail('served a launch whose factory raised')
     assert os.listdir(launch_dir) == []
+    assert caplog.records == [], 'a hatch that never served logs neither a start nor a stop'
 
 
 def test_a_server_that_cannot_start_after_binding_leaves_no_socket(launch_dir, monkeypatch):
@@ -133,3 +143,34 @@ def test_a_server_that_cannot_start_after_binding_leaves_no_socket(launch_dir, m
     with pytest.raises(RuntimeError, match='cannot start'), hatch.serving(os.path.join(launch_dir, 'hatch.sock'), b''):
         pytest.fail('served a launch whose server did not start')
     assert os.listdir(launch_dir) == []
+
+
+def test_a_server_that_does_not_stop_is_warned_of_and_does_not_hold_the_launch(launch_dir, monkeypatch, caplog):
+    class _Wedged:
+        def add_insecure_port(self, address):
+            return len(address)
+
+        def start(self):
+            pass
+
+        def stop(self, _grace):
+            return threading.Event()  # never set
+
+    monkeypatch.setattr(postern.grpc.grpc, 'server', lambda _pool, interceptors: _Wedged() if interceptors else None)
+    monkeypatch.setattr(postern.grpc, '_STOP_TIMEOUT', 0.01)
+    path = os.path.join(launch_dir, 'hatch.sock')
+    with caplog.at_level(logging.INFO, logger='postern.grpc'), GrpcHatch(allowlist=set()).serving(path, b''):
+        pass
+    assert [(r.levelno, r.getMessage()) for r in caplog.records] == [
+        (logging.INFO, f'grpc hatch serving at {path}'),
+        (logging.WARNING, f'grpc hatch at {path} had not stopped after 0.01 s'),
+    ]
+
+
+@pytest.mark.parametrize(
+    ('max_workers', 'error'),
+    [(0, ValueError), (-1, ValueError), (1.5, TypeError), (True, TypeError), (None, TypeError)],
+)
+def test_a_pool_size_no_pool_can_have_is_refused_when_the_hatch_is_built(max_workers, error):
+    with pytest.raises(error, match=r'GrpcHatch\.max_workers must be'):
+        GrpcHatch(allowlist=set(), max_workers=max_workers)

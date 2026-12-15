@@ -48,8 +48,10 @@ from postern import _log
 
 log = logging.getLogger(__name__)
 
-# A generated ``add_<Service>Servicer_to_server``.
-_Register = Callable[[typing.Any, grpc.Server], None]
+_Servicer = typing.TypeVar('_Servicer')
+
+# How long ending a launch waits for its server to stop.
+_STOP_TIMEOUT = 5.0
 
 
 class _Allowlist(grpc.ServerInterceptor):
@@ -99,19 +101,29 @@ class GrpcHatch:
     Args:
         allowlist: The full method names, ``/package.Service/Method``, the guest
             may call. Any other is ``PERMISSION_DENIED``.
-        max_workers: The size of each launch's thread pool.
+        max_workers: The size of each launch's thread pool, at least 1.
+
+    Raises:
+        TypeError: If ``max_workers`` is not an int.
+        ValueError: If ``max_workers`` is less than 1.
     """
 
     def __init__(self, allowlist: typing.Iterable[str], *, max_workers: int = 8) -> None:
+        if not isinstance(max_workers, int) or isinstance(max_workers, bool):
+            raise TypeError(f'GrpcHatch.max_workers must be an int, got {max_workers!r}')
+        if max_workers < 1:
+            raise ValueError(f'GrpcHatch.max_workers must be at least 1, got {max_workers}')
         self._allowlist = frozenset(allowlist)
         self._max_workers = max_workers
-        self._registrations: list[tuple[_Register, Callable[[bytes], object]]] = []
+        self._registrations: list[Callable[[bytes, grpc.Server], None]] = []
 
-    def add_servicer(self, register: _Register, servicer: object) -> None:
+    def add_servicer(self, register: Callable[[_Servicer, grpc.Server], None], servicer: _Servicer) -> None:
         """Serve ``servicer`` to every launch, via its generated ``add_<Service>Servicer_to_server``."""
-        self._registrations.append((register, lambda _launch_token: servicer))
+        self._registrations.append(lambda _launch_token, server: register(servicer, server))
 
-    def add_servicer_factory(self, register: _Register, factory: Callable[[bytes], object]) -> None:
+    def add_servicer_factory(
+        self, register: Callable[[_Servicer, grpc.Server], None], factory: Callable[[bytes], _Servicer]
+    ) -> None:
         """Serve each launch a servicer of its own.
 
         Args:
@@ -123,7 +135,7 @@ class GrpcHatch:
                 it fails the launch unchanged. `postern.Sandbox.verify` launches
                 too, with an empty token.
         """
-        self._registrations.append((register, factory))
+        self._registrations.append(lambda launch_token, server: register(factory(launch_token), server))
 
     @contextlib.contextmanager
     def serving(self, socket_path: str, launch_token: bytes) -> Generator[None, None, None]:
@@ -132,7 +144,9 @@ class GrpcHatch:
         The block is entered with the socket bound and the server started, and left
         with the listener down and the socket file removed. A call still in a
         servicer method then is aborted for the guest, and the method is left to
-        return on its thread: it is not waited for.
+        return on its thread: it is not waited for. A server that has not stopped
+        in 5 seconds is logged at WARNING and left behind, so that ending a launch
+        is bounded.
 
         Args:
             socket_path: Where to bind, in a directory only the caller can reach:
@@ -141,20 +155,25 @@ class GrpcHatch:
         """
         pool = futures.ThreadPoolExecutor(max_workers=self._max_workers, thread_name_prefix='postern-grpc')
         server = grpc.server(pool, interceptors=[_Allowlist(self._allowlist)])
+        started = False
         try:
             try:
-                for register, factory in tuple(self._registrations):
-                    register(factory(launch_token), server)
+                for registration in tuple(self._registrations):
+                    registration(launch_token, server)
                 server.add_insecure_port(f'unix:{socket_path}')
                 server.start()
+                started = True
                 log.info('grpc hatch serving at %s', socket_path)
                 yield
             finally:
                 # Waited for, so the listener is down when this returns; stop() on a server never started is a no-op.
-                server.stop(0).wait()
+                stopped = server.stop(0).wait(_STOP_TIMEOUT)
                 with contextlib.suppress(FileNotFoundError):
                     os.unlink(socket_path)
-                log.info('grpc hatch at %s stopped', socket_path)
+                if not stopped:
+                    log.warning('grpc hatch at %s had not stopped after %g s', socket_path, _STOP_TIMEOUT)
+                elif started:
+                    log.info('grpc hatch at %s stopped', socket_path)
         finally:
             # grpc never shuts down the pool it is given.
             pool.shutdown(wait=False, cancel_futures=True)
