@@ -12,8 +12,8 @@ import time
 
 import pytest
 
-import postern.unix as unix_module
-from postern.unix import Process, UnixSocketHatch, splice_subprocess
+from postern import _stdio
+from postern.handlers import Process, Stream, to_stdio, to_stdio_of
 
 _DEADLINE = 25.0
 
@@ -34,7 +34,7 @@ def _beating(path: pathlib.Path, stale_after: float = 2.5) -> bool:
         return False
 
 
-def test_a_term_ignoring_group_member_does_not_survive_teardown(tmp_path: pathlib.Path) -> None:
+def test_a_term_ignoring_group_member_does_not_survive_teardown(serve, tmp_path: pathlib.Path) -> None:
     """Escalation is keyed on the group, not on the leader's exit.
 
     A group member that ignores ``SIGTERM`` — a sidecar with a handler — survives a
@@ -47,8 +47,7 @@ def test_a_term_ignoring_group_member_does_not_survive_teardown(tmp_path: pathli
         '-c',
         f'(trap "" TERM; while : ; do date +%s > {heartbeat} ; sleep 0.5 ; done) &\nexec cat\n',
     ]
-    hatch = UnixSocketHatch(splice_subprocess(argv), name='esc', max_conns=2, grace=1.0)
-    hatch.start()
+    hatch = serve(to_stdio(argv, max_conns=2, grace=1.0), name='esc')
     conn = socket.socket(socket.AF_UNIX)
     conn.settimeout(_DEADLINE)
     try:
@@ -56,15 +55,14 @@ def test_a_term_ignoring_group_member_does_not_survive_teardown(tmp_path: pathli
         conn.sendall(b'req\n')
         assert conn.recv(64) == b'req\n'
         assert _wait_until(lambda: _beating(heartbeat)), 'the command never started its background child'
-        # close() is the path that signals a *live* command, so it is the path where
-        # the leader can die inside grace and take the escalation with it.
+        # Ending the launch is the path that signals a *live* command, so it is the
+        # path where the leader can die inside grace and take the escalation with it.
         hatch.close()
         assert _wait_until(lambda: not _beating(heartbeat)), (
             'a SIGTERM-ignoring member of the command group outlived teardown'
         )
     finally:
         conn.close()
-        hatch.close()
 
 
 def test_the_escalation_test_is_not_vacuous(tmp_path: pathlib.Path) -> None:
@@ -102,8 +100,8 @@ def test_the_escalation_test_is_not_vacuous(tmp_path: pathlib.Path) -> None:
 def test_await_command_never_waits_on_a_pid_that_is_no_longer_ours() -> None:
     """``EVFILT_PROC`` registers happily against a recycled pid.
 
-    So a `Popen` something else has already waited (``close()`` racing this
-    connection, or a handler adopting a finished process) must not be registered by
+    So a `Popen` something else has already waited (`Commands.stop` racing this
+    connection, or a chooser adopting a finished process) must not be registered by
     raw pid: once that pid is recycled the wait succeeds against a stranger and
     blocks for *its* lifetime.
     """
@@ -115,7 +113,7 @@ def test_await_command_never_waits_on_a_pid_that_is_no_longer_ours() -> None:
     verdict._proc = finished
     try:
         start = time.monotonic()
-        unix_module._await_command(verdict)
+        _stdio._await_command(verdict)
         waited = time.monotonic() - start
     finally:
         stranger.kill()
@@ -146,10 +144,10 @@ def test_grace_still_bounds_the_wait_for_a_command_that_ignores_sigterm() -> Non
 # from_popen drops the declarative path's defaults; the disclosure is detected  #
 # --------------------------------------------------------------------------- #
 @pytest.mark.skipif(not pathlib.Path('/proc/self/fd').exists(), reason='the fd-2 check needs /proc')
-def test_an_adopted_popen_with_stderr_merged_into_the_guest_socket_is_refused() -> None:
+def test_an_adopted_popen_with_stderr_merged_into_the_guest_socket_is_refused(serve) -> None:
     """stdout *is* the guest's socket, so ``stderr=STDOUT`` hands it host state.
 
-    `_check_stderr` refuses this at construction, but only for a verdict that
+    `check_stderr` refuses this at construction, but only for a verdict that
     declares its command: ``subprocess`` keeps no record of the ``stderr`` argument
     it was given, so ``proc.stderr`` is ``None`` whether it was ``DEVNULL`` or
     ``STDOUT`` and `from_popen`'s pipe check cannot see the difference.
@@ -157,7 +155,7 @@ def test_an_adopted_popen_with_stderr_merged_into_the_guest_socket_is_refused() 
     leak = 'HOST /srv/secrets/customer-a/repo.git'
     verdicts: list[Process] = []
 
-    def handler(stream) -> Process:
+    def choose(stream: Stream) -> Process:
         proc = subprocess.Popen(
             [sys.executable, '-c', f'import sys; sys.stderr.write({leak!r})'],
             stdin=stream.conn.fileno(),
@@ -169,22 +167,19 @@ def test_an_adopted_popen_with_stderr_merged_into_the_guest_socket_is_refused() 
         verdicts.append(verdict)
         return verdict
 
-    hatch = UnixSocketHatch(handler, name='fd2', grace=1.0)
-    hatch.start()
-    try:
-        conn = socket.socket(socket.AF_UNIX)
-        conn.settimeout(_DEADLINE)
-        conn.connect(hatch.socket_path)
-        conn.shutdown(socket.SHUT_WR)
-        got = b''
-        with contextlib.suppress(OSError):
-            while chunk := conn.recv(65536):
-                got += chunk
-        conn.close()
-    finally:
-        hatch.close()
+    hatch = serve(to_stdio_of(choose, grace=1.0), name='fd2')
+    conn = socket.socket(socket.AF_UNIX)
+    conn.settimeout(_DEADLINE)
+    conn.connect(hatch.socket_path)
+    conn.shutdown(socket.SHUT_WR)
+    got = b''
+    with contextlib.suppress(OSError):
+        while chunk := conn.recv(65536):
+            got += chunk
+    conn.close()
+    hatch.close()
     assert leak.encode() not in got, 'the guest received the command diagnostics through fd 2'
-    assert verdicts, 'the handler never ran'
+    assert verdicts, 'the chooser never ran'
     assert verdicts[0].proc is not None
     assert verdicts[0].proc.returncode is not None, 'the refused verdict was abandoned unreaped'
 
@@ -200,39 +195,35 @@ def test_a_process_with_no_argv_still_checks_stderr() -> None:
 # --------------------------------------------------------------------------- #
 # A verdict describes one connection                                           #
 # --------------------------------------------------------------------------- #
-def test_a_reused_verdict_is_refused_without_disturbing_the_first_connection() -> None:
+def test_a_reused_verdict_is_refused_without_disturbing_the_first_connection(serve) -> None:
     """A cached verdict must be refused, and connection 1 must not notice.
 
-    ``Process(argv)`` looks like an immutable description, so a handler that returns
+    ``Process(argv)`` looks like an immutable description, so a chooser that returns
     a module-level constant is the obvious mistake. Unrefused, the second connection
-    is attached to no command at all and its pool worker parks on the *first*
+    is attached to no command at all and its thread parks on the *first*
     connection's command.
     """
     shared = Process(['cat'])
-    hatch = UnixSocketHatch(lambda _stream: shared, name='once', max_conns=4, grace=0.5)
-    hatch.start()
-    try:
-        first = socket.socket(socket.AF_UNIX)
-        first.settimeout(_DEADLINE)
-        first.connect(hatch.socket_path)
-        first.sendall(b'mine')
-        assert first.recv(16) == b'mine'
+    hatch = serve(to_stdio_of(lambda _stream: shared, max_conns=4, grace=0.5), name='once')
+    first = socket.socket(socket.AF_UNIX)
+    first.settimeout(_DEADLINE)
+    first.connect(hatch.socket_path)
+    first.sendall(b'mine')
+    assert first.recv(16) == b'mine'
 
-        second = socket.socket(socket.AF_UNIX)
-        second.settimeout(_DEADLINE)
-        second.connect(hatch.socket_path)
-        # The refusal a raw stream can express: end-of-stream, promptly.
-        assert second.recv(16) == b'', 'the reused verdict was accepted for a second connection'
-        second.close()
+    second = socket.socket(socket.AF_UNIX)
+    second.settimeout(_DEADLINE)
+    second.connect(hatch.socket_path)
+    # The refusal a raw stream can express: end-of-stream, promptly.
+    assert second.recv(16) == b'', 'the reused verdict was accepted for a second connection'
+    second.close()
 
-        # And the first connection is untouched: still spliced, still alive.
-        first.sendall(b'still')
-        assert first.recv(16) == b'still', "the second connection's refusal disturbed the first"
-        assert shared.proc is not None
-        assert shared.proc.returncode is None, "the second connection tore down the first's command"
-        first.close()
-    finally:
-        hatch.close()
+    # And the first connection is untouched: still spliced, still alive.
+    first.sendall(b'still')
+    assert first.recv(16) == b'still', "the second connection's refusal disturbed the first"
+    assert shared.proc is not None
+    assert shared.proc.returncode is None, "the second connection tore down the first's command"
+    first.close()
 
 
 def test_proc_cannot_be_assigned_to_reach_the_adopted_path() -> None:
@@ -240,7 +231,7 @@ def test_proc_cannot_be_assigned_to_reach_the_adopted_path() -> None:
 
     That route skips every check in ``from_popen`` and would be accepted holding
     pipes nothing pumps. ``proc`` is read-only, so the bypass does not typecheck;
-    assigning the private field behind it still reaches the hatch, which refuses a
+    assigning the private field behind it still reaches ``_attach``, which refuses a
     command it was not asked to adopt.
     """
     proc = subprocess.Popen(
@@ -254,7 +245,7 @@ def test_proc_cannot_be_assigned_to_reach_the_adopted_path() -> None:
         verdict = Process()
         with pytest.raises(AttributeError):
             verdict.proc = proc  # type: ignore[misc]
-        verdict._proc = proc  # the private field is not an API, but the hatch still checks
+        verdict._proc = proc  # the private field is not an API, but _attach still checks
         left, right = socket.socketpair()
         try:
             with pytest.raises(ValueError, match=r'did not come from Process\.from_popen'):
@@ -271,29 +262,25 @@ def test_proc_cannot_be_assigned_to_reach_the_adopted_path() -> None:
 # --------------------------------------------------------------------------- #
 # The refusal drain: fast when nothing is queued, still orderly when it is      #
 # --------------------------------------------------------------------------- #
-def test_a_refusal_does_not_cost_the_whole_grace() -> None:
+def test_a_refusal_does_not_cost_the_whole_grace(serve) -> None:
     """A guest that connects and says nothing must not hold a slot for ``grace``.
 
     Waiting the full ``grace`` for a *first* byte the guest never sends is a slot it
     takes with nothing but ``connect()``, renewably.
     """
-    hatch = UnixSocketHatch(lambda _stream: None, name='fast', max_conns=1, grace=5.0)
-    hatch.start()
-    try:
-        start = time.monotonic()
-        for _ in range(2):
-            conn = socket.socket(socket.AF_UNIX)
-            conn.settimeout(_DEADLINE)
-            conn.connect(hatch.socket_path)
-            assert conn.recv(16) == b''  # the refusal
-            conn.close()
-        elapsed = time.monotonic() - start
-    finally:
-        hatch.close()
+    hatch = serve(to_stdio_of(lambda _stream: None, max_conns=1, grace=5.0), name='fast')
+    start = time.monotonic()
+    for _ in range(2):
+        conn = socket.socket(socket.AF_UNIX)
+        conn.settimeout(_DEADLINE)
+        conn.connect(hatch.socket_path)
+        assert conn.recv(16) == b''  # the refusal
+        conn.close()
+    elapsed = time.monotonic() - start
     assert elapsed < 2.0, f'two refusals at grace=5.0 took {elapsed:.1f}s'
 
 
-def test_a_refusal_still_drains_queued_bytes_so_the_guest_reads_eof() -> None:
+def test_a_refusal_still_drains_queued_bytes_so_the_guest_reads_eof(serve) -> None:
     """The hard requirement the fast path must not regress.
 
     Closing an ``AF_UNIX`` socket with bytes unread in its receive queue resets the
@@ -301,39 +288,31 @@ def test_a_refusal_still_drains_queued_bytes_so_the_guest_reads_eof() -> None:
     protocol error rather than as "the exchange is over". So a refusal has to consume
     what the guest already sent.
     """
-    hatch = UnixSocketHatch(lambda _stream: None, name='orderly', max_conns=1, grace=5.0)
-    hatch.start()
-    try:
-        conn = socket.socket(socket.AF_UNIX)
-        conn.settimeout(_DEADLINE)
-        conn.connect(hatch.socket_path)
-        conn.sendall(b'q' * 8192)  # queued, and nothing on the host will ever read it
-        assert conn.recv(16) == b'', 'a refusal with bytes queued did not end in end-of-stream'
-        conn.close()
-    finally:
-        hatch.close()
+    hatch = serve(to_stdio_of(lambda _stream: None, max_conns=1, grace=5.0), name='orderly')
+    conn = socket.socket(socket.AF_UNIX)
+    conn.settimeout(_DEADLINE)
+    conn.connect(hatch.socket_path)
+    conn.sendall(b'q' * 8192)  # queued, and nothing on the host will ever read it
+    assert conn.recv(16) == b'', 'a refusal with bytes queued did not end in end-of-stream'
+    conn.close()
 
 
 @pytest.mark.skipif(not sys.platform.startswith('linux'), reason='unix_release_sock resets the peer on Linux')
-def test_the_drain_is_what_prevents_that_reset(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_drain_is_what_prevents_that_reset(serve, monkeypatch: pytest.MonkeyPatch) -> None:
     """Neuter the drain and the guest above must read a reset instead of EOF.
 
     Linux-gated because the reset is ``unix_release_sock``'s doing: on darwin the
     same unread queue at last close gives the peer a plain end-of-stream.
     """
-    monkeypatch.setattr(unix_module, '_drain', lambda *_args: None)
-    hatch = UnixSocketHatch(lambda _stream: None, name='reset', max_conns=1, grace=5.0)
-    hatch.start()
+    monkeypatch.setattr(_stdio, 'drain', lambda *_args: None)
+    hatch = serve(to_stdio_of(lambda _stream: None, max_conns=1, grace=5.0), name='reset')
+    conn = socket.socket(socket.AF_UNIX)
+    conn.settimeout(_DEADLINE)
+    conn.connect(hatch.socket_path)
     try:
-        conn = socket.socket(socket.AF_UNIX)
-        conn.settimeout(_DEADLINE)
-        conn.connect(hatch.socket_path)
-        try:
-            conn.sendall(b'q' * 8192)
-            with pytest.raises(ConnectionResetError):
-                conn.recv(65536)
-        except BrokenPipeError:
-            pass
-        conn.close()
-    finally:
-        hatch.close()
+        conn.sendall(b'q' * 8192)
+        with pytest.raises(ConnectionResetError):
+            conn.recv(65536)
+    except BrokenPipeError:
+        pass
+    conn.close()

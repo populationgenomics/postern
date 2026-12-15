@@ -22,8 +22,9 @@ from collections.abc import Callable, Iterator
 import pytest
 
 from postern import IsolationError, Sandbox, SandboxProfile, _sandbox, available
-from postern.handlers import Handoff, HandoffError, Receiver, to_service
+from postern.handlers import Handoff, HandoffError, Receiver, on_thread, to_service, to_stdio
 from postern.tcp import TcpSocketHatch
+from postern.unix import UnixSocketHatch
 
 pytestmark = pytest.mark.skipif(not available(), reason='requires Linux + bubblewrap')
 requires_root = pytest.mark.skipif(os.geteuid() != 0, reason='a uid drop needs root')
@@ -110,7 +111,7 @@ def test_the_guest_reaches_each_handler_on_its_port(echo):
     files, git = echo('files'), echo('git')
     sandbox = Sandbox(
         SandboxProfile(),
-        forwards=[
+        hatch=[
             TcpSocketHatch(8080, to_service(files.receiver.path)),
             TcpSocketHatch(9418, to_service(git.receiver.path)),
         ],
@@ -120,9 +121,60 @@ def test_the_guest_reaches_each_handler_on_its_port(echo):
     assert result.stdout.splitlines() == ['files:hello 8080', 'git:hello 9418']
 
 
+def _answer_with_token(connection: socket.socket, launch_token: bytes) -> None:
+    received = b''
+    while chunk := connection.recv(4096):
+        received += chunk
+    connection.sendall(launch_token + b':' + received)
+
+
+def test_a_port_is_served_in_the_controller_by_a_function_and_by_a_command():
+    hatches = [TcpSocketHatch(8080, on_thread(_answer_with_token)), TcpSocketHatch(9000, to_stdio(['cat']))]
+    with Sandbox(SandboxProfile(), hatch=hatches) as sandbox:
+        result = sandbox.run(_client(8080, 9000), timeout=30, launch_token=b'launch-3')
+    assert result.ok, result.stderr
+    assert result.stdout.splitlines() == ['launch-3:hello 8080', 'hello 9000']
+
+
+_BOTH_KINDS = """
+import os, socket
+for conn in (socket.socket(socket.AF_UNIX), socket.socket()):
+    with conn:
+        conn.connect(os.environ['POSTERN_HATCH_FILES'] if conn.family == socket.AF_UNIX else ('127.0.0.1', 8080))
+        conn.sendall(b'hello')
+        conn.shutdown(socket.SHUT_WR)
+        reply = b''
+        while chunk := conn.recv(4096):
+            reply += chunk
+        print(reply.decode())
+"""
+
+
+def test_one_sandbox_carries_a_unix_and_a_tcp_socket_hatch_whose_handlers_are_called_in_their_order(echo):
+    service = echo('service')
+    order: list[tuple[str | None, int | None]] = []
+
+    def recording(handler: Callable[[Handoff], None]) -> Callable[[Handoff], None]:
+        def record(handoff: Handoff) -> None:
+            order.append((handoff.name, handoff.guest_port))
+            handler(handoff)
+
+        return record
+
+    hatches = [
+        TcpSocketHatch(8080, recording(to_service(service.receiver.path))),
+        UnixSocketHatch('files', recording(on_thread(_answer_with_token))),
+    ]
+    with Sandbox(SandboxProfile(), hatch=hatches) as sandbox:
+        result = sandbox.run(['python3', '-c', _BOTH_KINDS], timeout=30, launch_token=b'launch-4')
+    assert result.ok, result.stderr
+    assert result.stdout.splitlines() == ['launch-4:hello', 'service:hello']
+    assert order == [(None, 8080), ('files', None)]
+
+
 def test_a_port_below_1024_needs_no_capability_in_the_guest(echo):
     handler = echo('web')
-    result = Sandbox(SandboxProfile(), forwards=[TcpSocketHatch(80, to_service(handler.receiver.path))]).run(
+    result = Sandbox(SandboxProfile(), hatch=[TcpSocketHatch(80, to_service(handler.receiver.path))]).run(
         _client(80), timeout=30
     )
     assert result.ok, result.stderr
@@ -131,7 +183,7 @@ def test_a_port_below_1024_needs_no_capability_in_the_guest(echo):
 
 def test_each_launch_hands_over_its_own_listener_and_ends_it(echo):
     handler = echo('files')
-    sandbox = Sandbox(SandboxProfile(), forwards=[TcpSocketHatch(8080, to_service(handler.receiver.path))])
+    sandbox = Sandbox(SandboxProfile(), hatch=[TcpSocketHatch(8080, to_service(handler.receiver.path))])
     for _ in range(2):
         assert sandbox.run(_client(8080), timeout=30).stdout == 'files:hello 8080\n'
     assert len(handler.handoffs) == 2
@@ -169,20 +221,20 @@ _LAUNCHES = {
 @pytest.mark.parametrize('method', list(_LAUNCHES))
 def test_a_launch_hands_its_handler_the_token_the_caller_gave_it(echo, method):
     handler = echo('files')
-    with Sandbox(SandboxProfile(), forwards=[TcpSocketHatch(8080, to_service(handler.receiver.path))]) as sandbox:
+    with Sandbox(SandboxProfile(), hatch=[TcpSocketHatch(8080, to_service(handler.receiver.path))]) as sandbox:
         assert _LAUNCHES[method](sandbox, b'launch-17')
     _wait_for(lambda: handler.ended == [8080])  # the handler takes the handoff on a thread of its own
     assert [handoff.token for handoff in handler.handoffs] == [b'launch-17']
 
 
-def test_a_sandbox_without_forwards_runs_a_launch_given_a_token():
+def test_a_sandbox_without_a_hatch_runs_a_launch_given_a_token():
     with Sandbox(SandboxProfile()) as sandbox:
         assert sandbox.run(['true'], timeout=30, launch_token=b'launch-17').ok
 
 
 def test_successive_launches_each_carry_their_own_token(echo):
     handler = echo('files')
-    with Sandbox(SandboxProfile(), forwards=[TcpSocketHatch(8080, to_service(handler.receiver.path))]) as sandbox:
+    with Sandbox(SandboxProfile(), hatch=[TcpSocketHatch(8080, to_service(handler.receiver.path))]) as sandbox:
         assert sandbox.run(_client(8080), timeout=30, launch_token=b'first').ok
         assert sandbox.run(_client(8080), timeout=30).ok
     _wait_for(lambda: handler.ended == [8080, 8080])
@@ -193,7 +245,7 @@ def test_a_port_busy_on_the_host_is_free_in_the_guest(echo):
     handler = echo('files')
     with socket.create_server(('127.0.0.1', 0)) as host_listener:
         port = host_listener.getsockname()[1]
-        sandbox = Sandbox(SandboxProfile(), forwards=[TcpSocketHatch(port, to_service(handler.receiver.path))])
+        sandbox = Sandbox(SandboxProfile(), hatch=[TcpSocketHatch(port, to_service(handler.receiver.path))])
         result = sandbox.run(_client(port), timeout=30)
     assert result.ok, result.stderr
     assert result.stdout == f'files:hello {port}\n'
@@ -209,7 +261,7 @@ def test_the_guest_cannot_take_a_forwarded_port(echo):
         'except OSError as exc:\n'
         '    print(exc.errno)\n'
     )
-    result = Sandbox(SandboxProfile(), forwards=[TcpSocketHatch(8080, to_service(handler.receiver.path))]).run_python(
+    result = Sandbox(SandboxProfile(), hatch=[TcpSocketHatch(8080, to_service(handler.receiver.path))]).run_python(
         probe
     )
     assert result.ok, result.stderr
@@ -227,7 +279,7 @@ def test_ipv6_loopback_reaches_the_handler_too(echo):
         'else:\n'
         '    conn.sendall(b"v6"); conn.shutdown(socket.SHUT_WR); print(conn.recv(64).decode())\n'
     )
-    result = Sandbox(SandboxProfile(), forwards=[TcpSocketHatch(8080, to_service(handler.receiver.path))]).run_python(
+    result = Sandbox(SandboxProfile(), hatch=[TcpSocketHatch(8080, to_service(handler.receiver.path))]).run_python(
         probe
     )
     assert result.ok, result.stderr
@@ -239,7 +291,7 @@ def test_ipv6_loopback_reaches_the_handler_too(echo):
 def test_the_guest_inherits_no_launch_descriptors(echo):
     handler = echo('files')
     listing = 'import os; print(" ".join(sorted(os.listdir("/proc/self/fd"))))'
-    result = Sandbox(SandboxProfile(), forwards=[TcpSocketHatch(8080, to_service(handler.receiver.path))]).run(
+    result = Sandbox(SandboxProfile(), hatch=[TcpSocketHatch(8080, to_service(handler.receiver.path))]).run(
         ['python3', '-c', listing], timeout=30
     )
     assert result.ok, result.stderr
@@ -257,7 +309,7 @@ def test_the_guest_still_has_no_route_out(echo):
         'except OSError as exc:\n'
         '    print(type(exc).__name__)\n'
     )
-    result = Sandbox(SandboxProfile(), forwards=[TcpSocketHatch(8080, to_service(handler.receiver.path))]).run_python(
+    result = Sandbox(SandboxProfile(), hatch=[TcpSocketHatch(8080, to_service(handler.receiver.path))]).run_python(
         probe
     )
     assert result.ok, result.stderr
@@ -265,7 +317,7 @@ def test_the_guest_still_has_no_route_out(echo):
 
 
 def test_an_unreachable_handler_fails_the_launch_before_the_guest_runs(tmp_path):
-    sandbox = Sandbox(SandboxProfile(), forwards=[TcpSocketHatch(8080, to_service(tmp_path / 'nobody.sock'))])
+    sandbox = Sandbox(SandboxProfile(), hatch=[TcpSocketHatch(8080, to_service(tmp_path / 'nobody.sock'))])
     with pytest.raises(ConnectionError, match=r'nobody\.sock'):
         sandbox.start(['touch', '/workspace/ran'])
     assert not (sandbox.workspace / 'ran').exists()
@@ -275,7 +327,7 @@ def test_a_handler_after_an_unreachable_one_is_never_left_holding_a_listener(ech
     first = echo('files')
     sandbox = Sandbox(
         SandboxProfile(),
-        forwards=[
+        hatch=[
             TcpSocketHatch(8080, to_service(first.receiver.path)),
             TcpSocketHatch(8081, to_service(tmp_path / 'nobody.sock')),
         ],
@@ -288,9 +340,7 @@ def test_a_handler_after_an_unreachable_one_is_never_left_holding_a_listener(ech
 def test_a_guest_that_dies_in_setup_reports_bwraps_error(echo):
     handler = echo('files')
     profile = SandboxProfile(required_ro_binds=[('/nonexistent-bind-source', '/x')])
-    result = Sandbox(profile, forwards=[TcpSocketHatch(8080, to_service(handler.receiver.path))]).run(
-        ['true'], timeout=30
-    )
+    result = Sandbox(profile, hatch=[TcpSocketHatch(8080, to_service(handler.receiver.path))]).run(['true'], timeout=30)
     assert not result.ok
     assert 'nonexistent-bind-source' in result.stderr
 
@@ -319,13 +369,13 @@ def _with_an_init_that_cannot_be_executed(tmp_path: pathlib.Path, patch: pytest.
 )
 def test_a_launch_that_bwrap_cannot_set_up_hands_its_handler_nothing(echo, tmp_path, monkeypatch, profile):
     handler = echo('files')
-    forwards = [TcpSocketHatch(8080, to_service(handler.receiver.path))]
-    with monkeypatch.context() as patch, Sandbox(profile(tmp_path, patch), forwards=forwards) as broken:
+    hatches = [TcpSocketHatch(8080, to_service(handler.receiver.path))]
+    with monkeypatch.context() as patch, Sandbox(profile(tmp_path, patch), hatch=hatches) as broken:
         result = broken.run(['true'], timeout=30, launch_token=b'cannot-set-up')
     assert not result.ok
     assert result.stderr.startswith('bwrap: '), result.stderr
     # The handler takes handoffs in the order they were sent, so one from the broken launch would come first.
-    with Sandbox(SandboxProfile(), forwards=forwards) as sandbox:
+    with Sandbox(SandboxProfile(), hatch=hatches) as sandbox:
         assert sandbox.run(['true'], timeout=30, launch_token=b'set-up').ok
     _wait_for(lambda: [handoff.token for handoff in handler.handoffs][-1:] == [b'set-up'])
     assert [handoff.token for handoff in handler.handoffs] == [b'set-up']
@@ -338,7 +388,7 @@ def test_a_launch_whose_init_never_says_that_it_runs_raises(tmp_path, monkeypatc
     monkeypatch.setattr(_sandbox, '_INFO_TIMEOUT_S', 1.0)
     monkeypatch.setattr(_sandbox, '_PACKAGED_INIT', init)
     with (
-        Sandbox(SandboxProfile(), forwards=[TcpSocketHatch(8080, to_service(tmp_path / 'handler.sock'))]) as sandbox,
+        Sandbox(SandboxProfile(), hatch=[TcpSocketHatch(8080, to_service(tmp_path / 'handler.sock'))]) as sandbox,
         pytest.raises(IsolationError, match=r'did not start the guest init within 1\.0s'),
     ):
         sandbox.start(['true'])
@@ -350,15 +400,15 @@ def test_an_init_that_ends_without_saying_that_it_runs_hands_its_handler_nothing
     init.write_text('#!/bin/sh\necho "usage: postern-init" >&2\nexit 2\n')
     init.chmod(0o755)
     handler = echo('files')
-    forwards = [TcpSocketHatch(8080, to_service(handler.receiver.path))]
+    hatches = [TcpSocketHatch(8080, to_service(handler.receiver.path))]
     with monkeypatch.context() as patch:
         patch.setattr(_sandbox, '_PACKAGED_INIT', init)
-        with Sandbox(SandboxProfile(), forwards=forwards) as stale:
+        with Sandbox(SandboxProfile(), hatch=hatches) as stale:
             result = stale.run(['true'], timeout=30, launch_token=b'stale-init')
     assert result.returncode == 2
     assert result.stderr == 'usage: postern-init\n'
     # The handler takes handoffs in the order they were sent, so one from the stale launch would come first.
-    with Sandbox(SandboxProfile(), forwards=forwards) as sandbox:
+    with Sandbox(SandboxProfile(), hatch=hatches) as sandbox:
         assert sandbox.run(['true'], timeout=30, launch_token=b'set-up').ok
     _wait_for(lambda: [handoff.token for handoff in handler.handoffs][-1:] == [b'set-up'])
     assert [handoff.token for handoff in handler.handoffs] == [b'set-up']
@@ -368,7 +418,7 @@ def test_a_launch_that_cannot_make_its_hold_leaves_no_descriptor_open(tmp_path, 
     def out_of_descriptors(*_args: object, **_kwargs: object) -> None:
         raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
 
-    with Sandbox(SandboxProfile(), forwards=[TcpSocketHatch(8080, to_service(tmp_path / 'handler.sock'))]) as sandbox:
+    with Sandbox(SandboxProfile(), hatch=[TcpSocketHatch(8080, to_service(tmp_path / 'handler.sock'))]) as sandbox:
         monkeypatch.setattr(_sandbox.socket, 'socketpair', out_of_descriptors)
         before = sorted(os.listdir('/proc/self/fd'))
         with pytest.raises(OSError, match='Too many open files'):
@@ -379,7 +429,7 @@ def test_a_launch_that_cannot_make_its_hold_leaves_no_descriptor_open(tmp_path, 
 def test_a_guest_port_in_use_by_another_forward_is_refused_up_front(tmp_path):
     with pytest.raises(ValueError, match=r'more than once: \[8080\]'):
         Sandbox(
-            forwards=[
+            hatch=[
                 TcpSocketHatch(8080, to_service(tmp_path / 'a.sock')),
                 TcpSocketHatch(8080, to_service(tmp_path / 'b.sock')),
             ]
@@ -388,13 +438,13 @@ def test_a_guest_port_in_use_by_another_forward_is_refused_up_front(tmp_path):
 
 def test_verify_proves_the_forwarding_path(echo):
     handler = echo('files')
-    Sandbox(SandboxProfile(), forwards=[TcpSocketHatch(8080, to_service(handler.receiver.path))]).verify()
+    Sandbox(SandboxProfile(), hatch=[TcpSocketHatch(8080, to_service(handler.receiver.path))]).verify()
     _wait_for(lambda: handler.ended == [8080])
 
 
 def test_verify_fails_while_a_handler_is_down(tmp_path):
     with pytest.raises(ConnectionError, match=r'nobody\.sock'):
-        Sandbox(SandboxProfile(), forwards=[TcpSocketHatch(8080, to_service(tmp_path / 'nobody.sock'))]).verify()
+        Sandbox(SandboxProfile(), hatch=[TcpSocketHatch(8080, to_service(tmp_path / 'nobody.sock'))]).verify()
 
 
 def _wait_for(condition: Callable[[], bool], timeout: float = 10) -> None:
@@ -443,8 +493,8 @@ with Receiver(sys.argv[3]) as receiver:
     threading.Thread(target=serve, daemon=True).start()
     profile = SandboxProfile(host_uid=65534, host_gid=65534)
     probe = 'import socket; print(socket.create_connection(("127.0.0.1", 8080), timeout=10).recv(16).decode())'
-    forwards = [TcpSocketHatch(8080, to_service(receiver.path))]
-    result = Sandbox(profile, forwards=forwards).run(['python3', '-c', probe], timeout=30)
+    hatches = [TcpSocketHatch(8080, to_service(receiver.path))]
+    result = Sandbox(profile, hatch=hatches).run(['python3', '-c', probe], timeout=30)
 print(result.returncode, result.stdout.strip(), result.stderr.strip()[-300:])
 """
 

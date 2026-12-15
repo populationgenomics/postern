@@ -19,6 +19,21 @@ The handlers shipped here cover where a connection can be served:
 
 * `to_service` hands the listener to a long-lived service in another process,
   over that service's control socket, where a `Receiver` takes it.
+* `to_stdio` starts a command for each connection, with the connection as the
+  command's stdin and stdout. `to_stdio_of` does the same with a command chosen
+  per connection.
+* `on_thread` calls a function of yours for each connection, on a thread in the
+  controller.
+
+The last three serve in the controller. postern accepts the connections on a
+thread it starts for the launch and serves each on a thread of its own, at most
+``max_conns`` at once per launch and hatch: nothing is shared between two
+launches. When the launch's `postern.Process` is closed, the guest is stopped
+first, so every connection reads end-of-stream; then postern shuts down the
+connections still open, reaps the commands behind them, and waits up to 5
+seconds for the threads to finish, logging at WARNING any that have not. A
+closed launch therefore has nothing of its own left running, unless that
+warning says otherwise.
 
 Any other callable taking a `Handoff` is a handler too. One that keeps the
 handoff past its return must close it when the launch ends, which
@@ -46,7 +61,7 @@ handler starts.
                 ...                                         # an ordinary TCP connection
 
     # The controller:
-    sandbox = Sandbox(profile, forwards=[TcpSocketHatch(8080, to_service('/run/files/control.sock'))])
+    sandbox = Sandbox(profile, hatch=TcpSocketHatch(8080, to_service('/run/files/control.sock')))
     sandbox.run(['curl', 'http://127.0.0.1:8080/x'], launch_token=b'launch-17')   # handoff.token
 
 A service learns a launch has ended when postern closes that launch's control
@@ -105,12 +120,16 @@ import os
 import select
 import socket
 import struct
+import subprocess
 import threading
 import time
 import typing
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Sequence
 
-from postern import _process
+from postern import _log, _process, _stdio, _threads
+
+# Bound as names, not reached through _stdio: __all__ below re-exports these two.
+from postern._stdio import Process, Stream
 
 log = logging.getLogger(__name__)
 
@@ -128,8 +147,12 @@ _SERVICE_TIMEOUT_S = 10.0
 _HANDOFF_TIMEOUT_S = 10.0
 # Linux's: a peer's shutdown(SHUT_WR), which a hang-up's POLLHUP does not report.
 _POLLRDHUP = typing.cast('int', getattr(select, 'POLLRDHUP', 0))
-# The pause before accepting again while this process is out of descriptors.
+# The pause before accepting again while this process is out of descriptors or of threads.
 _ACCEPT_RETRY_S = 0.05
+# Connections one launch is served at once on one hatch; gates accepting, not dispatch.
+_DEFAULT_MAX_CONNS = 8
+# How long ending a launch waits for the threads that serve its connections.
+_END_TIMEOUT_S = 5.0
 
 
 class HandoffError(Exception):
@@ -243,7 +266,10 @@ class Handoff:
         except OSError as exc:
             if exc.errno not in (errno.EMFILE, errno.ENFILE):
                 raise
-            time.sleep(_ACCEPT_RETRY_S)  # out of descriptors here; the guest's dial waits in the backlog
+            # Out of descriptors here, which the guest cannot cause past the cap on its connections; its dial waits
+            # in the backlog. The pause bounds this at 1/_ACCEPT_RETRY_S lines a second.
+            log.warning('%s: accept() failed for want of descriptors: %s; retrying', _described(self), exc)
+            time.sleep(_ACCEPT_RETRY_S)
             return None
         connection.setblocking(True)
         return connection
@@ -273,7 +299,7 @@ class Handoff:
 
 
 class Receiver:
-    """A handler's control socket: where postern hands it each launch's listener.
+    """A service's control socket: where `to_service` hands it each launch's listener.
 
     An ``AF_UNIX`` ``SOCK_SEQPACKET`` socket, so a handoff arrives as one message,
     whole or not at all; a stream connection is refused. Binds ``path`` on
@@ -593,3 +619,332 @@ def _send(service: str, handoff: Handoff, timeout: float) -> socket.socket:
         control.close()
         raise
     return control
+
+
+def _hatch(handoff: Handoff) -> str:
+    """The hatch ``handoff`` is for, in a word: its name, or its guest port in decimal."""
+    return handoff.name if handoff.name is not None else str(handoff.guest_port)
+
+
+def _check_max_conns(max_conns: int) -> None:
+    if isinstance(max_conns, bool) or not isinstance(max_conns, int):
+        raise TypeError(f'max_conns must be an int, got {max_conns!r}')
+    if max_conns < 1:
+        raise ValueError(f'max_conns must be at least 1, got {max_conns}')
+
+
+class _Connections:
+    """One launch's connections on one hatch, each served on a thread of its own, at most ``max_conns`` at once.
+
+    The cap gates *accepting*, not dispatch to a queue: a connection can live as
+    long as the guest likes, so a queue of accepted connections would be a queue
+    of this process's descriptors, and a guest that opens thousands would walk
+    the controller to EMFILE while doing no work. At the cap the accept loop stops
+    accepting, which leaves further connections in the kernel's backlog, where
+    they cost this process nothing.
+    """
+
+    def __init__(
+        self,
+        handoff: Handoff,
+        serve: Callable[[socket.socket], None],
+        stop: Callable[[socket.socket], None],
+        max_conns: int,
+    ) -> None:
+        """Start accepting ``handoff``'s connections.
+
+        Args:
+            handoff: The launch's handoff, closed when accepting stops.
+            serve: Called on a connection's thread to serve it to its end; the
+                connection is closed when it returns. It must not raise.
+            stop: Called by :meth:`end` for each connection still being served, to
+                make its ``serve`` return.
+            max_conns: Connections served at once.
+        """
+        self._handoff = handoff
+        self._serve = serve
+        self._stop = stop
+        self._hatch = _hatch(handoff)
+        self._slots = threading.Semaphore(max_conns)
+        self._lock = threading.Lock()
+        self._live: dict[socket.socket, threading.Thread] = {}
+        self._ended = False
+        self._acceptor = threading.Thread(target=self._accept, name=f'postern-{self._hatch}-accept')
+        self._acceptor.start()
+
+    def _accept(self) -> None:
+        with self._handoff:
+            while self._accept_one():
+                pass
+
+    def _accept_one(self) -> bool:
+        """Wait for a slot and then a connection, and start its thread. False once there are no more to accept."""
+        # The slot before the connection: one not yet accepted costs no descriptor here.
+        self._slots.acquire()
+        if self._ended:
+            return False
+        try:
+            connection = self._handoff.accept()
+        except (OSError, ValueError) as exc:
+            log.warning('%s stopped accepting: %s', _described(self._handoff), exc)
+            return False
+        if connection is None:
+            return False
+        thread = threading.Thread(target=self._run, args=(connection,), name=f'postern-{self._hatch}-conn')
+        with self._lock:
+            if self._ended:
+                connection.close()
+                return False
+            try:
+                thread.start()
+            except RuntimeError as exc:
+                failure = exc
+            else:
+                self._live[connection] = thread
+                return True
+        connection.close()
+        self._slots.release()
+        log.warning('%s: cannot start a thread for a connection: %s; retrying', _described(self._handoff), failure)
+        time.sleep(_ACCEPT_RETRY_S)
+        return True
+
+    def _run(self, connection: socket.socket) -> None:
+        try:
+            self._serve(connection)
+        finally:
+            with self._lock:
+                self._live.pop(connection, None)
+            with contextlib.suppress(OSError):
+                connection.close()
+            self._slots.release()
+
+    def end(self) -> None:
+        """Stop accepting, end what is in flight, and wait a bounded time for the threads.
+
+        Called once the launch's control connection has hung up, which is what
+        ends the accept loop's wait for a connection.
+        """
+        with self._lock:
+            self._ended = True
+            live = dict(self._live)
+        self._slots.release()  # an accept loop waiting at the cap
+        for connection in live:
+            self._stop(connection)
+        running = _threads.outliving([self._acceptor, *live.values()], time.monotonic() + _END_TIMEOUT_S)
+        if running:
+            log.warning(
+                '%s: %d thread(s) still serving %g s after the launch ended',
+                _described(self._handoff),
+                running,
+                _END_TIMEOUT_S,
+            )
+
+
+def on_thread(
+    handle: Callable[[socket.socket, bytes], None], *, max_conns: int = _DEFAULT_MAX_CONNS
+) -> Callable[[Handoff], None]:
+    """A handler that serves each of the guest's connections by calling ``handle`` on a thread in the controller.
+
+        handle(connection, launch_token) -> None
+
+    ``connection`` is the accepted socket, blocking, and ``launch_token`` the token
+    the caller gave the launch. ``handle`` serves the connection and returns when
+    it is done with it: postern closes the connection then, so there is no
+    cleanup to forget and nothing to keep past the return. It need not watch for
+    the launch ending, because the guest is stopped first, which is end-of-stream
+    on every connection, and postern then shuts down any still open.
+
+    ``handle`` runs on guest input. An exception from it drops that connection
+    and is logged at WARNING, the traceback at DEBUG; the hatch serves on. The
+    guest then reads end-of-stream: what it is still sending is discarded first,
+    for up to 5 seconds. Up to
+    ``max_conns`` calls run at once for one launch, each on its own thread, and
+    two launches share none, so ``handle`` is called concurrently wherever one
+    object is given to more than one. It must not ``os.fork()``.
+
+    Args:
+        handle: Serves one connection.
+        max_conns: Connections one launch is served at once. Further ones wait in
+            the kernel's backlog, unaccepted, so this is the bound on the
+            descriptors and threads one guest can hold here.
+
+    Returns:
+        The handler, for `postern.tcp.TcpSocketHatch` or
+        `postern.unix.UnixSocketHatch`.
+
+    Raises:
+        TypeError: If ``handle`` is not callable, or ``max_conns`` not an int.
+        ValueError: If ``max_conns`` is less than 1.
+    """
+    if not callable(handle):
+        raise TypeError(f'on_thread(handle) takes a callable, got {handle!r}')
+    _check_max_conns(max_conns)
+
+    def handler(handoff: Handoff) -> None:
+        hatch = _hatch(handoff)
+
+        def serve(connection: socket.socket) -> None:
+            try:
+                handle(connection, handoff.token)
+            except Exception as exc:  # noqa: BLE001 — it runs on guest input; contain it to this connection
+                _log.report_handler_failure(log, hatch, exc)
+                # So that the guest reads end-of-stream, as for a refusal, and not a reset for what it had sent.
+                _stdio.drain(connection, _stdio.DEFAULT_GRACE)
+
+        connections = _Connections(handoff, serve, _stdio.unblock, max_conns)
+        handoff._endings.callback(connections.end)  # noqa: SLF001 — this module's own
+
+    return handler
+
+
+def to_stdio_of(
+    choose: Callable[[Stream], Process | None],
+    *,
+    max_conns: int = _DEFAULT_MAX_CONNS,
+    grace: float = _stdio.DEFAULT_GRACE,
+) -> Callable[[Handoff], None]:
+    """A handler that starts, for each connection, the command ``choose`` picks for it.
+
+        choose(stream) -> Process | None
+
+    ``choose`` is called on the connection's thread with a `Stream`: the accepted
+    connection, the hatch it arrived on and the launch's token. It returns
+    ``Process(argv)`` to run that command with the connection as its stdin and
+    stdout, or ``None`` to refuse, which the guest reads as end-of-stream. It owns
+    all policy, and may read a bounded preamble first (`Stream.read_preamble`).
+    `to_stdio` is the common case, one fixed command.
+
+    postern spawns the command and owns its lifecycle: it waits for it, and when
+    the connection or the launch ends terminates, kills and reaps its process
+    group. The socket is the command's stdio, so the kernel moves the bytes and
+    nothing here pumps them. ``choose`` runs on guest input: an exception from it
+    drops that connection and is logged at WARNING.
+
+    Args:
+        choose: Picks one connection's command, or refuses it.
+        max_conns: Connections one launch is served at once, each of which can
+            hold a command, a socket and a thread for as long as the guest keeps
+            it open. Further ones wait in the kernel's backlog, unaccepted, so
+            this is the real bound on what one guest can pin.
+        grace: Seconds to wait for a command to exit after ``SIGTERM`` before
+            ``SIGKILL``, and for the guest to stop sending before a refused
+            connection is closed. It bounds teardown, not the stream's lifetime.
+
+    Returns:
+        The handler, for `postern.unix.UnixSocketHatch` or
+        `postern.tcp.TcpSocketHatch`.
+
+    Raises:
+        TypeError: If ``choose`` is not callable, or ``max_conns`` not an int.
+        ValueError: If ``max_conns`` is less than 1.
+    """
+    if not callable(choose):
+        raise TypeError(
+            f'to_stdio_of(choose) takes a callable, got {choose!r}; for one fixed command use to_stdio(argv)'
+        )
+    _check_max_conns(max_conns)
+
+    def handler(handoff: Handoff) -> None:
+        commands = _stdio.Commands(choose, hatch=_hatch(handoff), token=handoff.token, grace=grace)
+        connections = _Connections(handoff, commands.serve, commands.stop, max_conns)
+        handoff._endings.callback(connections.end)  # noqa: SLF001 — this module's own
+
+    return handler
+
+
+def to_stdio(
+    argv: Sequence[str],
+    *,
+    cwd: str | os.PathLike[str] | None = None,
+    env: dict[str, str] | None = None,
+    stderr: int | None = subprocess.DEVNULL,
+    max_conns: int = _DEFAULT_MAX_CONNS,
+    grace: float = _stdio.DEFAULT_GRACE,
+) -> Callable[[Handoff], None]:
+    r"""A handler that runs ``argv`` for each connection, with the connection as its stdin and stdout.
+
+    The capability is the exact argv, fixed here and unreachable from the guest:
+    guest bytes become the command's **stdin** and nothing else, so there is no
+    quoting, no injection, and no way to reach a different repository or a different
+    service. ``shell=False`` always. The socket is handed to the command as fds 0 and
+    1, so the kernel moves every byte and there is no payload cap to tune.
+
+    Args:
+        argv: The command, as a list (never a string through a shell).
+        env: Environment for the command. The default is a fixed minimal ``PATH``,
+            not the host's environment, and not even the controller's ``PATH``,
+            which routinely names the operator's home directory and tool installs,
+            and would both leak that to a process fed attacker-controlled input and
+            let ambient host state decide which binary ``argv[0]`` resolves to. Pass
+            an explicit dict to add what the command needs, e.g.
+            ``{'PATH': ..., 'GIT_PROTOCOL': 'version=2'}``.
+        cwd: Working directory. Defaults to ``/`` rather than inheriting the controller's
+            cwd, so the capability does not depend on where the controller was started.
+        stderr: Where the command's **fd 2** goes; discarded by default. It must not
+            be merged into the stream: a command's diagnostics quote host state
+            (``fatal: '/srv/secrets/repo.git' does not appear to be a git
+            repository``), so relaying them hands the guest a map of the host
+            filesystem. Point it at a file or an fd to keep them.
+
+            ``subprocess.STDOUT`` is refused for that reason, and
+            ``subprocess.PIPE`` because nothing reads it, so a command that fills the
+            pipe blocks in ``write(2)`` for ever and never exits, pinning the
+            connection's slot until its launch ends.
+
+            This covers fd 2 and nothing more. A command that multiplexes its own
+            diagnostics onto **stdout** routes around it, and git does: ``git
+            upload-archive`` reports the message above on its pkt-line sideband,
+            host path included. Where the command has such a channel, keep the host
+            path out of it: pass ``cwd`` and a bare basename in ``argv`` rather
+            than an absolute path.
+        max_conns: As for `to_stdio_of`.
+        grace: As for `to_stdio_of`.
+
+    Returns:
+        The handler, for `postern.unix.UnixSocketHatch` or
+        `postern.tcp.TcpSocketHatch`.
+
+    Raises:
+        TypeError: If ``max_conns`` is not an int.
+        ValueError: If ``argv`` is empty, ``stderr`` is ``PIPE`` or ``STDOUT``, or
+            ``max_conns`` is less than 1.
+
+    Note:
+        The command's own **stdin grammar** is part of the capability, and is the one
+        thing this function cannot check for you. A fixed argv means guest bytes
+        never become *this* process's argv; it does not mean they cannot become a
+        *downstream* process's argv or a shell command, if the command you chose
+        offers that. ``git upload-pack`` does not. ``sqlite3``
+        (``.shell``/``.system``/``.import``), ``psql`` (``\!``, ``COPY … FROM
+        PROGRAM``), ``mysql`` (``system``), ``ftp``, ``gdb`` and ``ed`` all do, and
+        splicing any of them hands the guest host command execution however
+        read-only the flags look. Choose a command whose stdin grants nothing beyond
+        the capability you meant to grant.
+    """
+    # Eagerly, so a bad stderr fails when the handler is made rather than on the first connection.
+    _stdio.check_stderr(stderr)
+    command = list(argv)
+    if not command:
+        raise ValueError('to_stdio(argv) requires a command')
+
+    def choose(_stream: Stream) -> Process:
+        return Process(command, cwd=cwd, env=env, stderr=stderr)
+
+    return to_stdio_of(choose, max_conns=max_conns, grace=grace)
+
+
+__all__ = [
+    'MAX_TOKEN',
+    'Handoff',
+    'HandoffError',
+    'Process',
+    'Receiver',
+    'Stream',
+    'check_handler',
+    'check_token',
+    'handing',
+    'on_thread',
+    'to_service',
+    'to_stdio',
+    'to_stdio_of',
+]

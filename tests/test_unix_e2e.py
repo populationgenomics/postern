@@ -1,6 +1,6 @@
 """End-to-end: sealed sandbox + Unix socket hatch, reached from both entrypoints.
 
-Where ``test_unix_hatch`` covers the hatch, this covers the *wiring*: the socket
+Where ``test_unix_hatch`` covers the handlers, this covers the *wiring*: the socket
 arrives inside the jail under its name, a guest with no network reaches it and
 nothing else, and a **bare argv** entrypoint gets the capability, not just guest
 Python. The clone is a real ``git clone`` inside bubblewrap against a real ``git
@@ -12,13 +12,17 @@ on the host, which the default profile binds read-only into the guest.
 
 import errno
 import os
+import pathlib
 import shutil
 import subprocess
+import threading
+import time
 
 import pytest
 
 from postern import Sandbox, SandboxProfile, available
-from postern.unix import UnixSocketHatch, git_url, splice_subprocess
+from postern.handlers import HandoffError, Receiver, on_thread, to_service, to_stdio
+from postern.unix import UnixSocketHatch, git_url
 
 pytestmark = pytest.mark.skipif(not available(), reason='requires Linux + bubblewrap')
 
@@ -65,15 +69,15 @@ def origin_repo(tmp_path):
 
 
 def test_guest_python_reaches_a_named_unix_socket_hatch():
-    hatch = UnixSocketHatch(splice_subprocess(['cat']), name='echo')
-    result = Sandbox(SandboxProfile(), hatch=hatch).run_python(_GUEST)
-    hatch.close()
+    hatch = UnixSocketHatch('echo', to_stdio(['cat']))
+    with Sandbox(SandboxProfile(), hatch=hatch) as sandbox:
+        result = sandbox.run_python(_GUEST)
     assert result.ok, result.stderr
     assert 'STREAM ping from the guest' in result.stdout
 
 
 def test_guest_has_no_network_but_still_reaches_the_unix_socket_hatch():
-    hatch = UnixSocketHatch(splice_subprocess(['cat']), name='echo')
+    hatch = UnixSocketHatch('echo', to_stdio(['cat']))
     code = (
         'import socket\n'
         'try:\n'
@@ -81,8 +85,8 @@ def test_guest_has_no_network_but_still_reaches_the_unix_socket_hatch():
         'except OSError:\n'
         "    print('no-egress')\n" + _GUEST
     )
-    result = Sandbox(SandboxProfile(), hatch=hatch).run_python(code)
-    hatch.close()
+    with Sandbox(SandboxProfile(), hatch=hatch) as sandbox:
+        result = sandbox.run_python(code)
     assert result.ok, result.stderr
     assert 'no-egress' in result.stdout
     assert 'EGRESS' not in result.stdout
@@ -91,7 +95,7 @@ def test_guest_has_no_network_but_still_reaches_the_unix_socket_hatch():
 
 def test_the_guest_cannot_change_the_mode_of_a_hatch_socket_it_can_still_reach():
     # The socket is the guest's by kernel uid unless bwrap drops to another, so only the read-only bind refuses this.
-    hatch = UnixSocketHatch(splice_subprocess(['cat']), name='echo')
+    hatch = UnixSocketHatch('echo', to_stdio(['cat']))
     code = (
         'import os\n'
         'try:\n'
@@ -101,7 +105,6 @@ def test_the_guest_cannot_change_the_mode_of_a_hatch_socket_it_can_still_reach()
     )
     with Sandbox(SandboxProfile(), hatch=hatch) as sandbox:
         result = sandbox.run_python(code)
-    hatch.close()
     assert result.ok, result.stderr
     assert f'refused {errno.EROFS}' in result.stdout
     assert 'STREAM ping from the guest' in result.stdout
@@ -111,25 +114,15 @@ def test_the_guest_cannot_change_the_mode_of_a_hatch_socket_it_can_still_reach()
 def test_bare_argv_entrypoint_clones_through_the_hatch(origin_repo):
     # `git` is the work argv the init execs, with nothing in-guest to relay
     # through: the clone works because the hatch is a file the guest opens.
-    hatch = UnixSocketHatch(splice_subprocess(['git', 'upload-pack', str(origin_repo)]), name='repo')
-    sandbox = Sandbox(SandboxProfile(), hatch=hatch)
-    result = sandbox.run(
-        [
-            'git',
-            '-c',
-            'protocol.ext.allow=always',
-            'clone',
-            '-q',
-            git_url('repo'),
-            '/workspace/clone',
-        ],
-        timeout=180,
-    )
-    hatch.close()
-    assert result.ok, f'{result.returncode}: {result.stderr}'
-    with sandbox.accessor() as workspace:
-        assert (workspace / 'clone/hello.txt').read_bytes() == b'cloned through the hatch\n'
-    sandbox.close()
+    hatch = UnixSocketHatch('repo', to_stdio(['git', 'upload-pack', str(origin_repo)]))
+    with Sandbox(SandboxProfile(), hatch=hatch) as sandbox:
+        result = sandbox.run(
+            ['git', '-c', 'protocol.ext.allow=always', 'clone', '-q', git_url('repo'), '/workspace/clone'],
+            timeout=180,
+        )
+        assert result.ok, f'{result.returncode}: {result.stderr}'
+        with sandbox.accessor() as workspace:
+            assert (workspace / 'clone/hello.txt').read_bytes() == b'cloned through the hatch\n'
 
 
 @requires_git
@@ -196,14 +189,107 @@ def test_bulk_bytes_move_both_ways_through_the_bound_in_connector() -> None:
     says nothing about the full-duplex case.
     """
     size = 64 * 1024 * 1024
-    hatch = UnixSocketHatch(splice_subprocess(['cat']), name='duplex', grace=5.0)
-    try:
-        sandbox = Sandbox(SandboxProfile(), hatch=hatch)
-        try:
-            result = sandbox.run_python(_DUPLEX_GUEST % {'size': size}, timeout=300)
-        finally:
-            sandbox.close()
-    finally:
-        hatch.close()
+    hatch = UnixSocketHatch('duplex', to_stdio(['cat'], grace=5.0))
+    with Sandbox(SandboxProfile(), hatch=hatch) as sandbox:
+        result = sandbox.run_python(_DUPLEX_GUEST % {'size': size}, timeout=300)
     assert result.ok, f'guest failed: rc={result.returncode} {result.stderr[-800:]}'
     assert f'ECHOED {size} OF {size}' in result.stdout, result.stdout[-400:]
+
+
+# -- what a launch gives a handler, and when --------------------------------- #
+def _launch_threads() -> list[str]:
+    return sorted(thread.name for thread in threading.enumerate() if thread.name.endswith(('-accept', '-conn')))
+
+
+def test_a_handler_in_the_controller_serves_each_launch_its_own_socket_with_its_token():
+    def handle(connection, launch_token):
+        received = b''
+        while chunk := connection.recv(65536):
+            received += chunk
+        connection.sendall(launch_token + b' heard ' + received)
+
+    hatch = UnixSocketHatch('echo', on_thread(handle))
+    with (
+        Sandbox(SandboxProfile(), hatch=hatch) as sandbox,
+        sandbox.start_python(_GUEST, launch_token=b'one') as first,
+        sandbox.start_python(_GUEST, launch_token=b'two') as second,
+    ):
+        results = [first.communicate(timeout=60), second.communicate(timeout=60)]
+    assert [result.stdout.strip() for result in results] == [
+        'STREAM one heard ping from the guest',
+        'STREAM two heard ping from the guest',
+    ]
+    assert _launch_threads() == [], 'a closed launch leaves none of its threads running'
+
+
+def test_a_handler_is_called_once_the_sandbox_is_set_up_and_before_the_command_starts():
+    seen = []
+
+    def handler(handoff):
+        time.sleep(0.3)  # long enough for a command that was not held to have written its file
+        seen.append((handoff.name, handoff.guest_port, handoff.token, sorted(os.listdir(sandbox.workspace))))
+        handoff.close()
+
+    with Sandbox(SandboxProfile(), hatch=UnixSocketHatch('echo', handler)) as sandbox:
+        result = sandbox.run_bash('touch /workspace/started', launch_token=b'launch-7')
+        assert result.ok, result.stderr
+        assert sorted(os.listdir(sandbox.workspace)) == ['started']
+    assert seen == [('echo', None, b'launch-7', [])]
+
+
+def test_a_handler_that_raises_fails_the_launch_unchanged_and_the_command_never_runs():
+    class RefusedError(Exception):
+        pass
+
+    def refuse(_handoff):
+        raise RefusedError('not this launch')
+
+    with Sandbox(SandboxProfile(), hatch=UnixSocketHatch('echo', refuse)) as sandbox:
+        with pytest.raises(RefusedError, match='not this launch'):
+            sandbox.run_bash('touch /workspace/started')
+        assert os.listdir(sandbox.workspace) == []
+    assert _launch_threads() == []
+
+
+def test_a_launch_that_bwrap_cannot_set_up_calls_no_handler(tmp_path):
+    called = []
+    profile = SandboxProfile(rootfs=tmp_path / 'no-such-rootfs')
+    with Sandbox(profile, hatch=UnixSocketHatch('echo', called.append)) as sandbox:
+        result = sandbox.run(['true'])
+    assert not result.ok
+    assert called == []
+
+
+def test_a_unix_socket_hatch_is_served_by_a_service_in_another_thread_of_control(tmp_path: pathlib.Path):
+    served = []
+
+    def serve(receiver: Receiver) -> None:
+        while True:
+            try:
+                handoff = receiver.receive()
+            except HandoffError:
+                continue
+            except OSError:
+                return  # the receiver was closed
+            with handoff:
+                while (connection := handoff.accept()) is not None:
+                    with connection:
+                        received = b''
+                        while chunk := connection.recv(65536):
+                            received += chunk
+                        connection.sendall(handoff.token + b' via the service: ' + received)
+                served.append((handoff.name, handoff.guest_port, handoff.token))
+
+    with Receiver(tmp_path / 'control.sock') as receiver:
+        service = threading.Thread(target=serve, args=(receiver,))
+        service.start()
+        try:
+            hatch = UnixSocketHatch('echo', to_service(receiver.path))
+            with Sandbox(SandboxProfile(), hatch=hatch) as sandbox:
+                result = sandbox.run_python(_GUEST, launch_token=b'launch-9')
+        finally:
+            receiver.close()
+            service.join(10)
+    assert result.ok, result.stderr
+    assert 'STREAM launch-9 via the service: ping from the guest' in result.stdout
+    assert served == [('echo', None, b'launch-9')], 'the service saw the launch end'

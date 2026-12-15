@@ -7,7 +7,7 @@ tools that speak TCP and cannot dial a Unix socket.
     from postern.handlers import to_service
     from postern.tcp import TcpSocketHatch
 
-    sandbox = Sandbox(profile, forwards=[TcpSocketHatch(8080, to_service('/run/files/control.sock'))])
+    sandbox = Sandbox(profile, hatch=TcpSocketHatch(8080, to_service('/run/files/control.sock')))
     sandbox.run(['curl', 'http://127.0.0.1:8080/x'])
 
 What a handler receives for each launch, the handlers postern ships, and what one

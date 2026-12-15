@@ -1,9 +1,8 @@
-"""Sandbox hatch wiring: opt-in, several at once, and no colliding guest paths.
+"""Sandbox hatch wiring: opt-in, several at once of any kind, and no colliding guest paths or ports.
 
-Construction-only (no bubblewrap): the normalization and validation live in
-__init__, and the bind/env derivation is a pure function of the hatch objects —
-neither needs a launch. The bwrap end of the same wiring is covered by the e2e
-suites.
+No bubblewrap: the normalization and validation live in ``__init__``, the bind/env
+derivation is a pure function of the hatches, and binding a launch's sockets
+needs no launch. The bwrap end of the same wiring is covered by the e2e suites.
 """
 
 import contextlib
@@ -17,154 +16,15 @@ import pytest
 
 from postern import Sandbox
 from postern._sandbox import _GUEST_SOCK, GUEST_CONNECT, guest_env_var, guest_socket_path
+from postern.tcp import TcpSocketHatch
+from postern.unix import UnixSocketHatch
 
 
-class _FakeHatch:
-    """A minimal Hatch: the unnamed singleton, bound at POSTERN_HATCH."""
+class _FakeLaunchHatch:
+    """A hatch that serves each launch itself, as GrpcHatch does: binds where it is told, and records what it was given.
 
-    def __init__(self, path='/tmp/postern-fake.sock'):  # noqa: S108 — not opened, just a path
-        self._path = path
-
-    @property
-    def socket_path(self):
-        return self._path
-
-    @contextlib.contextmanager
-    def accepting(self):
-        yield self
-
-
-class _FakeNamedHatch(_FakeHatch):
-    """A named hatch, as UnixSocketHatch is: its own guest socket and env var."""
-
-    def __init__(self, name, path=None):
-        super().__init__(path or f'/tmp/postern-{name}.sock')  # noqa: S108 — not opened
-        self.guest_name = name
-
-
-class _FakeConnectorHatch(_FakeNamedHatch):
-    guest_connector = True
-
-
-def _wiring(sandbox):
-    """The binds and env for hatches that each serve on a socket of their own, as the fakes here do."""
-    return sandbox._hatch_wiring([hatch.socket_path for hatch in sandbox._hatches])
-
-
-# -- opt-in ------------------------------------------------------------------ #
-def test_no_hatch_opens_no_channel():
-    sandbox = Sandbox()
-    assert sandbox._hatches == []
-    binds, env = _wiring(sandbox)
-    sandbox.close()
-    assert binds == []
-    assert env == {}
-
-
-def test_single_hatch_is_normalized_to_a_list():
-    hatch = _FakeHatch()
-    sandbox = Sandbox(hatch=hatch)
-    assert sandbox._hatches == [hatch]
-    sandbox.close()
-
-
-def test_unnamed_hatch_keeps_the_legacy_socket_and_env_var():
-    # GrpcHatch declares no name, so nothing about its wiring changes.
-    sandbox = Sandbox(hatch=_FakeHatch())
-    binds, env = _wiring(sandbox)
-    sandbox.close()
-    assert binds == ['--ro-bind', '/tmp/postern-fake.sock', _GUEST_SOCK]  # noqa: S108
-    assert env == {'POSTERN_HATCH': _GUEST_SOCK}
-
-
-def test_two_unnamed_hatches_are_rejected():
-    with pytest.raises(ValueError, match='unnamed'):
-        Sandbox(hatch=[_FakeHatch(), _FakeHatch()])
-
-
-# -- named hatches: several of a kind, one socket per resource --------------- #
-def test_several_named_hatches_are_allowed():
-    # The point of naming: a Unix socket hatch per resource, which a single-hatch
-    # sandbox could not express.
-    a, b, c = _FakeNamedHatch('repo_a'), _FakeNamedHatch('repo_b'), _FakeNamedHatch('repo_c')
-    sandbox = Sandbox(hatch=[a, b, c])
-    assert sandbox._hatches == [a, b, c]
-    sandbox.close()
-
-
-def test_named_hatches_coexist_with_the_unnamed_one():
-    sandbox = Sandbox(hatch=[_FakeHatch(), _FakeNamedHatch('repo')])
-    binds, env = _wiring(sandbox)
-    sandbox.close()
-    assert env['POSTERN_HATCH'] == _GUEST_SOCK
-    assert env['POSTERN_HATCH_REPO'] == guest_socket_path('repo')
-    # Every guest path is distinct, or one bind would shadow another.
-    bound = [binds[i + 2] for i in range(0, len(binds), 3)]
-    assert len(set(bound)) == len(bound)
-
-
-def test_a_named_hatch_does_not_consume_the_unnamed_slot():
-    sandbox = Sandbox(hatch=[_FakeHatch(), _FakeNamedHatch('repo')])
-    sandbox.close()  # no ValueError: only the *unnamed* hatch is a singleton
-
-
-def test_duplicate_hatch_names_are_rejected():
-    # Two hatches of the same name collide on every derived artefact at once; the
-    # guest socket path is the one reported first because it is the one that would
-    # have silently shadowed a bind.
-    with pytest.raises(ValueError, match='must not share guest socket paths'):
-        Sandbox(hatch=[_FakeNamedHatch('repo'), _FakeNamedHatch('repo')])
-
-
-def test_env_var_and_socket_are_derived_from_the_name():
-    assert guest_env_var('repo') == 'POSTERN_HATCH_REPO'
-    assert guest_socket_path('repo') == '/run/postern/repo.sock'
-
-
-@pytest.mark.parametrize('name', ['has-dash', '../escape', 'a/b', '', '1st', 'with space'])
-def test_unusable_hatch_names_are_refused(name):
-    # A name is a path component and an env-var tail, so anything that could
-    # escape /run/postern or collide after upper-casing is refused outright.
-    with pytest.raises(ValueError, match='identifier'):
-        Sandbox(hatch=_FakeNamedHatch(name))
-
-
-# -- the in-guest connector -------------------------------------------------- #
-def test_connector_is_bound_only_when_a_hatch_asks_for_it():
-    plain = Sandbox(hatch=_FakeNamedHatch('repo'))
-    binds, env = _wiring(plain)
-    plain.close()
-    assert GUEST_CONNECT not in binds
-    assert 'POSTERN_CONNECT' not in env
-
-    wanting = Sandbox(hatch=_FakeConnectorHatch('repo'))
-    binds, env = _wiring(wanting)
-    wanting.close()
-    assert env['POSTERN_CONNECT'] == GUEST_CONNECT
-    assert binds[-3:] == ['--ro-bind', binds[-2], GUEST_CONNECT]
-
-
-def test_connector_is_bound_once_for_many_hatches():
-    sandbox = Sandbox(hatch=[_FakeConnectorHatch('a'), _FakeConnectorHatch('b')])
-    binds, _ = _wiring(sandbox)
-    sandbox.close()
-    assert binds.count(GUEST_CONNECT) == 1
-
-
-# -- run() gets the same wiring as run_python() ----------------------------- #
-def test_hatch_wiring_is_independent_of_the_entrypoint():
-    # Both entrypoints share one wiring helper, so a bare argv has the same
-    # capabilities as guest Python.
-    sandbox = Sandbox(hatch=[_FakeNamedHatch('repo'), _FakeHatch()])
-    binds, env = _wiring(sandbox)
-    sandbox.close()
-    assert binds[:3] == ['--ro-bind', '/tmp/postern-repo.sock', guest_socket_path('repo')]  # noqa: S108
-    assert set(env) == {'POSTERN_HATCH_REPO', 'POSTERN_HATCH'}
-
-
-# -- a hatch served per launch ---------------------------------------------- #
-class _FakePerLaunchHatch:
-    """A hatch served afresh for each launch: binds where it is told, and records what it was given."""
+    Unnamed, it is the singleton bound at POSTERN_HATCH.
+    """
 
     def __init__(self, name=None):
         if name is not None:
@@ -182,34 +42,221 @@ class _FakePerLaunchHatch:
                 os.unlink(socket_path)
 
 
-def test_a_per_launch_hatch_is_served_in_a_directory_only_the_controller_can_enter():
-    unnamed, named = _FakePerLaunchHatch(), _FakePerLaunchHatch('repo')
-    with Sandbox(hatch=[unnamed, named]) as sandbox, contextlib.ExitStack() as launch:
-        sockets = sandbox._serve_hatches(launch, b'launch-7')
-        directory = os.path.dirname(sockets[0])
-        assert [os.path.basename(path) for path in sockets] == ['hatch.sock', 'repo.sock']
-        assert os.path.dirname(sockets[1]) == directory
-        assert unnamed.served == [(sockets[0], b'launch-7')]
-        assert named.served == [(sockets[1], b'launch-7')]
+def _never_called(_handoff):
+    pytest.fail('a handler was called with no launch')
+
+
+def _wiring(*hatches):
+    """The binds and env for ``hatches``, each with a host socket named for its position."""
+    return Sandbox._hatch_wiring([(hatch, f'/host/{index}.sock') for index, hatch in enumerate(hatches)])
+
+
+# -- opt-in ------------------------------------------------------------------ #
+def test_no_hatch_opens_no_channel():
+    with Sandbox() as sandbox, contextlib.ExitStack() as launch:
+        assert sandbox._hatches == []
+        assert sandbox._serve_hatches(launch, b'') == ([], [])
+    assert _wiring() == ([], {})
+
+
+def test_single_hatch_is_normalized_to_a_list():
+    hatch = _FakeLaunchHatch()
+    with Sandbox(hatch=hatch) as sandbox:
+        assert sandbox._hatches == [hatch]
+
+
+@pytest.mark.parametrize('not_a_hatch', ['/run/x.sock', 8080, object()])
+def test_something_that_is_not_a_hatch_is_refused(not_a_hatch):
+    with pytest.raises(TypeError, match='a GrpcHatch, a UnixSocketHatch or a TcpSocketHatch'):
+        Sandbox(hatch=[_FakeLaunchHatch(), not_a_hatch])
+
+
+def test_the_unnamed_hatch_has_the_fixed_socket_and_env_var():
+    binds, env = _wiring(_FakeLaunchHatch())
+    assert binds == ['--ro-bind', '/host/0.sock', _GUEST_SOCK]
+    assert env == {'POSTERN_HATCH': _GUEST_SOCK}
+
+
+def test_two_unnamed_hatches_are_rejected():
+    with pytest.raises(ValueError, match='unnamed'):
+        Sandbox(hatch=[_FakeLaunchHatch(), _FakeLaunchHatch()])
+
+
+# -- named hatches: several of a kind, one socket per resource --------------- #
+def test_several_named_hatches_are_allowed():
+    # The point of naming: a Unix socket hatch per resource, which a single-hatch
+    # sandbox could not express.
+    hatches = [UnixSocketHatch(name, _never_called) for name in ('repo_a', 'repo_b', 'repo_c')]
+    with Sandbox(hatch=hatches) as sandbox:
+        assert sandbox._hatches == hatches
+
+
+def test_named_hatches_coexist_with_the_unnamed_one():
+    with Sandbox(hatch=[_FakeLaunchHatch(), UnixSocketHatch('repo', _never_called)]):
+        pass  # no ValueError: only the *unnamed* hatch is a singleton
+    binds, env = _wiring(_FakeLaunchHatch(), _FakeLaunchHatch('repo'))
+    assert env == {'POSTERN_HATCH': _GUEST_SOCK, 'POSTERN_HATCH_REPO': guest_socket_path('repo')}
+    # Every guest path is distinct, or one bind would shadow another.
+    bound = [binds[i + 2] for i in range(0, len(binds), 3)]
+    assert len(set(bound)) == len(bound)
+
+
+@pytest.mark.parametrize(
+    'second',
+    [UnixSocketHatch('repo', _never_called), _FakeLaunchHatch('repo')],
+    ids=['two-unix', 'a-unix-and-a-launch-hatch'],
+)
+def test_duplicate_hatch_names_are_rejected(second):
+    # Two hatches of the same name collide on every derived artefact at once; the
+    # guest socket path is the one reported first because it is the one that would
+    # have silently shadowed a bind.
+    with pytest.raises(ValueError, match='must not share guest socket paths'):
+        Sandbox(hatch=[UnixSocketHatch('repo', _never_called), second])
+
+
+def test_a_unix_socket_hatch_named_for_the_unnamed_socket_is_rejected():
+    with pytest.raises(ValueError, match='must not share guest socket paths'):
+        Sandbox(hatch=[_FakeLaunchHatch(), UnixSocketHatch('hatch', _never_called)])
+
+
+def test_names_that_differ_only_in_case_are_rejected():
+    with pytest.raises(ValueError, match='must not share guest environment variables'):
+        Sandbox(hatch=[UnixSocketHatch('repo', _never_called), UnixSocketHatch('REPO', _never_called)])
+
+
+def test_env_var_and_socket_are_derived_from_the_name():
+    assert guest_env_var('repo') == 'POSTERN_HATCH_REPO'
+    assert guest_socket_path('repo') == '/run/postern/repo.sock'
+    assert UnixSocketHatch('repo', _never_called).guest_env_var == 'POSTERN_HATCH_REPO'
+
+
+@pytest.mark.parametrize('name', ['has-dash', '../escape', 'a/b', '', '1st', 'with space'])
+def test_unusable_hatch_names_are_refused(name):
+    # A name is a path component and an env-var tail, so anything that could
+    # escape /run/postern or collide after upper-casing is refused outright.
+    with pytest.raises(ValueError, match='identifier'):
+        UnixSocketHatch(name, _never_called)
+    with pytest.raises(ValueError, match='identifier'):
+        Sandbox(hatch=_FakeLaunchHatch(name))
+
+
+def test_a_unix_socket_hatch_needs_a_name_a_callable_and_a_backlog():
+    with pytest.raises(TypeError, match=r'UnixSocketHatch\.name must be a str'):
+        UnixSocketHatch(_never_called, 'repo')  # pyright: ignore[reportArgumentType]
+    with pytest.raises(TypeError, match=r'pass postern\.handlers\.to_service\(path\)'):
+        UnixSocketHatch('repo', '/run/x.sock')  # pyright: ignore[reportArgumentType]
+    with pytest.raises(TypeError, match=r'UnixSocketHatch\.backlog must be an int'):
+        UnixSocketHatch('repo', _never_called, backlog=1.5)  # pyright: ignore[reportArgumentType]
+    with pytest.raises(ValueError, match='must not be negative'):
+        UnixSocketHatch('repo', _never_called, backlog=-1)
+
+
+# -- the in-guest connector -------------------------------------------------- #
+def test_connector_is_bound_only_when_a_hatch_asks_for_it():
+    binds, env = _wiring(_FakeLaunchHatch('repo'))
+    assert GUEST_CONNECT not in binds
+    assert 'POSTERN_CONNECT' not in env
+
+    binds, env = _wiring(UnixSocketHatch('repo', _never_called))
+    assert env['POSTERN_CONNECT'] == GUEST_CONNECT
+    assert binds[-3:] == ['--ro-bind', binds[-2], GUEST_CONNECT]
+
+
+def test_connector_is_bound_once_for_many_hatches():
+    binds, _ = _wiring(UnixSocketHatch('a', _never_called), UnixSocketHatch('b', _never_called))
+    assert binds.count(GUEST_CONNECT) == 1
+
+
+def test_hatch_wiring_follows_the_order_of_the_hatches():
+    binds, env = _wiring(_FakeLaunchHatch('repo'), _FakeLaunchHatch())
+    assert binds == ['--ro-bind', '/host/0.sock', guest_socket_path('repo'), '--ro-bind', '/host/1.sock', _GUEST_SOCK]
+    assert set(env) == {'POSTERN_HATCH_REPO', 'POSTERN_HATCH'}
+
+
+# -- TCP socket hatches ------------------------------------------------------ #
+def test_two_tcp_socket_hatches_cannot_name_one_port():
+    with pytest.raises(ValueError, match=r'TCP socket hatches name guest ports more than once: \[8080\]'):
+        Sandbox(hatch=[TcpSocketHatch(8080, _never_called), TcpSocketHatch(8080, _never_called)])
+
+
+def test_a_sandbox_takes_at_most_as_many_tcp_socket_hatches_as_the_port_opener_opens():
+    with Sandbox(hatch=[TcpSocketHatch(8000 + n, _never_called) for n in range(64)]):
+        pass
+    with pytest.raises(ValueError, match='at most 64 TCP socket hatches, got 65'):
+        Sandbox(hatch=[TcpSocketHatch(8000 + n, _never_called) for n in range(65)])
+
+
+def test_a_tcp_socket_hatch_has_no_socket_on_the_host_and_a_handoff_to_make():
+    hatch = TcpSocketHatch(8080, _never_called)
+    with Sandbox(hatch=hatch) as sandbox, contextlib.ExitStack() as launch:
+        sockets, handoffs = sandbox._serve_hatches(launch, b'')
+        assert sockets == []
+        assert [(each.handler, each.name, each.guest_port, each.listener) for each in handoffs] == [
+            (_never_called, None, 8080, None)
+        ]
+
+
+# -- a launch's sockets ------------------------------------------------------ #
+def test_each_socket_is_bound_in_a_directory_only_the_controller_can_enter():
+    unnamed, named, unix = _FakeLaunchHatch(), _FakeLaunchHatch('repo'), UnixSocketHatch('files', _never_called)
+    with Sandbox(hatch=[unnamed, named, unix]) as sandbox, contextlib.ExitStack() as launch:
+        sockets, handoffs = sandbox._serve_hatches(launch, b'launch-7')
+        paths = [path for _, path in sockets]
+        directory = os.path.dirname(paths[0])
+        assert [hatch for hatch, _ in sockets] == [unnamed, named, unix]
+        assert [os.path.relpath(path, directory) for path in paths] == ['hatch.sock', 'repo.sock', 'files.sock']
+        assert unnamed.served == [(paths[0], b'launch-7')]
+        assert named.served == [(paths[1], b'launch-7')]
         held = os.stat(directory)
         assert (held.st_uid, stat.S_IMODE(held.st_mode)) == (os.geteuid(), 0o700)
-        for path in sockets:
+        for path in paths:
             bound = os.stat(path)
             assert (bound.st_uid, stat.S_IMODE(bound.st_mode)) == (os.geteuid(), 0o600)
         binds, env = sandbox._hatch_wiring(sockets)
-        assert binds == ['--ro-bind', sockets[0], _GUEST_SOCK, '--ro-bind', sockets[1], guest_socket_path('repo')]
-        assert env == {'POSTERN_HATCH': _GUEST_SOCK, 'POSTERN_HATCH_REPO': guest_socket_path('repo')}
+        assert binds[:9] == [
+            *('--ro-bind', paths[0], _GUEST_SOCK),
+            *('--ro-bind', paths[1], guest_socket_path('repo')),
+            *('--ro-bind', paths[2], guest_socket_path('files')),
+        ]
+        assert set(env) == {'POSTERN_HATCH', 'POSTERN_HATCH_REPO', 'POSTERN_HATCH_FILES', 'POSTERN_CONNECT'}
+        assert len(handoffs) == 1
     assert not os.path.exists(directory)
 
 
+def test_a_unix_socket_hatch_is_listening_before_its_handler_is_called():
+    hatch = UnixSocketHatch('repo', _never_called, backlog=3)
+    with Sandbox(hatch=hatch) as sandbox, contextlib.ExitStack() as launch:
+        sockets, handoffs = sandbox._serve_hatches(launch, b'')
+        (pending,) = handoffs
+        assert (pending.handler, pending.name, pending.guest_port) == (_never_called, 'repo', None)
+        assert pending.listener is not None
+        assert pending.listener.getsockname() == sockets[0][1]
+        with socket.socket(socket.AF_UNIX) as guest:
+            guest.connect(sockets[0][1])  # waits in the backlog until a handler accepts it
+    assert pending.listener.fileno() == -1, 'a launch that ends before the handoff closes the listener it bound'
+
+
+def test_handoffs_are_made_in_the_order_of_the_hatches():
+    hatches = [
+        TcpSocketHatch(8080, _never_called),
+        UnixSocketHatch('repo', _never_called),
+        _FakeLaunchHatch(),
+        TcpSocketHatch(9418, _never_called),
+    ]
+    with Sandbox(hatch=hatches) as sandbox, contextlib.ExitStack() as launch:
+        _, handoffs = sandbox._serve_hatches(launch, b'')
+        assert [(each.name, each.guest_port) for each in handoffs] == [(None, 8080), ('repo', None), (None, 9418)]
+
+
 def test_each_launch_gets_a_directory_of_its_own():
-    hatch = _FakePerLaunchHatch()
+    hatch = _FakeLaunchHatch()
     with Sandbox(hatch=hatch) as sandbox, contextlib.ExitStack() as one, contextlib.ExitStack() as two:
-        first, second = sandbox._serve_hatches(one, b'1'), sandbox._serve_hatches(two, b'2')
-        assert os.path.dirname(first[0]) != os.path.dirname(second[0])
+        (first,), _ = sandbox._serve_hatches(one, b'1')
+        (second,), _ = sandbox._serve_hatches(two, b'2')
+        assert os.path.dirname(first[1]) != os.path.dirname(second[1])
         one.close()
-        assert not os.path.exists(os.path.dirname(first[0]))
-        assert os.path.exists(second[0])
+        assert not os.path.exists(os.path.dirname(first[1]))
+        assert os.path.exists(second[1])
 
 
 def test_a_hatch_that_cannot_serve_stops_the_ones_before_it():
@@ -221,7 +268,7 @@ def test_a_hatch_that_cannot_serve_stops_the_ones_before_it():
             raise OSError(f'cannot serve {launch_token!r} at {socket_path}')
             yield
 
-    first = _FakePerLaunchHatch()
+    first = _FakeLaunchHatch()
     with (
         Sandbox(hatch=[first, _Unservable()]) as sandbox,
         contextlib.ExitStack() as launch,
@@ -231,19 +278,16 @@ def test_a_hatch_that_cannot_serve_stops_the_ones_before_it():
     assert not os.path.exists(os.path.dirname(first.served[0][0]))
 
 
-def test_a_socket_path_too_long_to_bind_fails_the_launch_and_names_tmpdir(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    'hatch', [_FakeLaunchHatch(), UnixSocketHatch('repo', _never_called)], ids=['launch-hatch', 'unix-socket-hatch']
+)
+def test_a_socket_path_too_long_to_bind_fails_the_launch_and_names_tmpdir(tmp_path, monkeypatch, hatch):
     deep = tmp_path / ('d' * 100)
     deep.mkdir()
     monkeypatch.setattr(tempfile, 'tempdir', str(deep))
-    hatch = _FakePerLaunchHatch()
     with Sandbox(hatch=hatch) as sandbox:
         with contextlib.ExitStack() as launch, pytest.raises(OSError, match='point TMPDIR at a shorter directory') as e:
             sandbox._serve_hatches(launch, b'')
         assert e.value.errno == errno.ENAMETOOLONG
-    assert hatch.served == []
+    assert getattr(hatch, 'served', []) == []
     assert os.listdir(deep) == []
-
-
-def test_per_launch_hatches_cannot_share_a_guest_socket():
-    with pytest.raises(ValueError, match='guest socket paths'):
-        Sandbox(hatch=[_FakePerLaunchHatch(), _FakePerLaunchHatch('hatch')])

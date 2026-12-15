@@ -7,8 +7,9 @@ base system directories plus one writable workspace, `--cap-drop ALL`,
 init, PID 1 of its namespace: the static C init installed with postern, which
 adds the ``RLIMIT_NPROC`` fork-bomb backstop and reaps the guest's orphans. The
 guest's only channels to the outside are
-the `Hatch` and `LaunchHatch` sockets the caller binds in and the
-`postern.tcp.TcpSocketHatch` ports it serves from the host.
+its hatches: the Unix sockets the caller binds in (`LaunchHatch`,
+`ListenerHatch`) and the `postern.tcp.TcpSocketHatch` ports it serves from the
+host.
 
 The base system directories come from the host by default, or from a curated
 ``rootfs`` directory assembled at image-build time, which hides the host userland
@@ -54,8 +55,8 @@ _SHIM_SRC = str(pathlib.Path(__file__).with_name('_guest.py'))
 _PACKAGED_INIT = pathlib.Path(__file__).with_name('_bin') / 'postern-init'
 _PACKAGED_LAUNCH = pathlib.Path(__file__).with_name('_bin') / 'postern-launch'
 _PACKAGED_LISTEN = pathlib.Path(__file__).with_name('_bin') / 'postern-listen'
-# Where the launch puts the descriptors bwrap reads, in this order, and with
-# forwards the init's hold after them; postern-launch closes every one above.
+# Where the launch puts the descriptors bwrap reads, in this order, and with a
+# handoff to make the init's hold after them; postern-launch closes every one above.
 _INFO_SLOT = _process.FIRST_INHERITED
 _SECCOMP_SLOT = _INFO_SLOT + 1
 # The largest uid or gid: one more is (uid_t)-1, which the set*id calls read as "unchanged".
@@ -96,30 +97,14 @@ _PROC_RO_PATHS = (
 )
 
 
-class Hatch(typing.Protocol):
-    """A hatch that serves every launch on one socket of its own: a UDS path and a serving context.
-
-    Two optional attributes steer the wiring of this and of a `LaunchHatch`; a
-    hatch declaring neither is the unnamed singleton.
-
-    * ``guest_name`` — bind at ``/run/postern/<name>.sock`` and export
-      ``$POSTERN_HATCH_<NAME>`` rather than the single ``$POSTERN_HATCH``, which is
-      what lets one sandbox carry several hatches.
-    * ``guest_connector`` — bind `postern._stream_connect` at ``$POSTERN_CONNECT``
-      so the guest can splice a command's stdio to the socket.
-    """
-
-    @property
-    def socket_path(self) -> str: ...
-
-    def accepting(self) -> contextlib.AbstractContextManager[typing.Any]: ...
-
-
 class LaunchHatch(typing.Protocol):
-    """A hatch served afresh for each launch, on a socket `Sandbox` places and restricts.
+    """A hatch that serves each launch itself, on a Unix socket `Sandbox` places and restricts.
 
-    It holds configuration and no listener, so one object serves any number of
-    launches at once.
+    `postern.grpc.GrpcHatch` is one. It holds configuration and no listener, so
+    one object serves any number of launches at once. An optional ``guest_name``
+    attribute binds it at ``/run/postern/<name>.sock`` and exports
+    ``$POSTERN_HATCH_<NAME>``; without one it is the unnamed singleton at
+    ``$POSTERN_HATCH``.
     """
 
     def serving(self, socket_path: str, launch_token: bytes) -> contextlib.AbstractContextManager[object]:
@@ -131,9 +116,64 @@ class LaunchHatch(typing.Protocol):
         ...
 
 
-def _per_launch(hatch: Hatch | LaunchHatch) -> LaunchHatch | None:
-    """``hatch`` if it is served per launch, else None."""
+class ListenerHatch(typing.Protocol):
+    """A hatch that is a named Unix socket in the guest, which a handler serves: `postern.unix.UnixSocketHatch`.
+
+    `Sandbox` binds the socket for each launch, at ``/run/postern/<guest_name>.sock``
+    in the guest (``$POSTERN_HATCH_<NAME>``), and hands its listener to ``handler``
+    once bwrap has set the sandbox up. An optional ``guest_connector`` attribute
+    binds `postern._stream_connect` at ``$POSTERN_CONNECT`` so the guest can splice
+    a command's stdio to the socket.
+    """
+
+    @property
+    def guest_name(self) -> str: ...
+
+    @property
+    def handler(self) -> collections.abc.Callable[[handlers.Handoff], None]: ...
+
+    @property
+    def backlog(self) -> int: ...
+
+
+_BoundHatch = LaunchHatch | ListenerHatch
+_AnyHatch = LaunchHatch | ListenerHatch | tcp.TcpSocketHatch
+
+
+def _per_launch(hatch: _BoundHatch) -> LaunchHatch | None:
+    """``hatch`` if it serves each launch itself, else None."""
     return typing.cast('LaunchHatch', hatch) if callable(getattr(hatch, 'serving', None)) else None
+
+
+def _checked_hatch(hatch: object) -> _AnyHatch:
+    """``hatch``, if it is of a kind a sandbox can open.
+
+    Raises:
+        TypeError: If it is not.
+    """
+    handed = callable(getattr(hatch, 'handler', None)) and isinstance(getattr(hatch, 'guest_name', None), str)
+    if isinstance(hatch, tcp.TcpSocketHatch) or callable(getattr(hatch, 'serving', None)) or handed:
+        return typing.cast('_AnyHatch', hatch)
+    raise TypeError(f'hatch takes a GrpcHatch, a UnixSocketHatch or a TcpSocketHatch, got {hatch!r}')
+
+
+@dataclasses.dataclass
+class _Pending:
+    """One socket hatch's handoff for one launch, made once bwrap has set the sandbox up.
+
+    Attributes:
+        handler: What the handoff is made to.
+        name: A Unix socket hatch's name, else None.
+        guest_port: A TCP socket hatch's port, else None.
+        listener: A Unix socket hatch's listener, bound before bwrap starts. A TCP
+            one's is opened in the guest's network namespace, which does not exist
+            until then.
+    """
+
+    handler: collections.abc.Callable[[handlers.Handoff], None]
+    name: str | None = None
+    guest_port: int | None = None
+    listener: socket.socket | None = None
 
 
 def validate_guest_name(name: str) -> str:
@@ -167,18 +207,18 @@ def guest_env_var(name: str) -> str:
     return f'POSTERN_HATCH_{validate_guest_name(name).upper()}'
 
 
-def _guest_name(hatch: Hatch | LaunchHatch) -> str | None:
+def _guest_name(hatch: _BoundHatch) -> str | None:
     """A named hatch's name, or None for the unnamed singleton."""
     name = getattr(hatch, 'guest_name', None)
     return validate_guest_name(name) if name is not None else None
 
 
-def _wants_connector(hatch: Hatch | LaunchHatch) -> bool:
+def _wants_connector(hatch: _BoundHatch) -> bool:
     """Whether ``hatch``'s guest side needs the stdio↔UDS connector bound in."""
     return bool(getattr(hatch, 'guest_connector', False))
 
 
-def _hatch_paths(hatch: Hatch | LaunchHatch) -> tuple[str, str]:
+def _hatch_paths(hatch: _BoundHatch) -> tuple[str, str]:
     """The ``(guest socket path, guest env var)`` pair for one hatch.
 
     The single place a hatch's guest-side contract is decided.
@@ -461,8 +501,8 @@ def _stub_binds(
 
 _T = typing.TypeVar('_T')
 
-# How long a launch waits for bwrap to report the init's pid, and with forwards as
-# long again for the init to say that it runs. bwrap writes the pid once it has
+# How long a launch waits for bwrap to report the init's pid, and with a handoff to
+# make as long again for the init to say that it runs. bwrap writes the pid once it has
 # cloned the guest and execs the init once it has set the sandbox up, each within
 # milliseconds; one that fails first closes the channel, so this bounds only a
 # bwrap that hangs.
@@ -471,7 +511,7 @@ _INFO_TIMEOUT_S = 30.0
 # so this bounds only a hung process.
 _LISTEN_TIMEOUT_S = 10.0
 # What postern-listen sends at most, as its MAX_PORTS; and its status for a guest that has exited, as its EXIT_GONE.
-_MAX_FORWARDS = 64
+_MAX_PORTS = 64
 _LISTEN_GUEST_GONE = 3
 
 
@@ -748,7 +788,7 @@ def _spawn(
     *,
     seccomp_fd: int | None,
     profile: SandboxProfile,
-    forwards: collections.abc.Sequence[tcp.TcpSocketHatch],
+    handoffs: collections.abc.Sequence[_Pending],
     launch_token: bytes,
     resources: contextlib.ExitStack,
 ) -> _process.Launch:
@@ -759,14 +799,14 @@ def _spawn(
     lands; ``--info-fd`` is added here. ``entrypoint`` is the command line of the
     guest's init, which bwrap execs once it has set the sandbox up.
 
-    With ``forwards``, ``--hold`` is added to the init's command line. bwrap
-    reports the init's pid before it sets anything up, so the pid does not say that
-    the sandbox exists; the init's byte on the hold does. Only then does
-    :func:`_forward_ports` hand each port's listener, with ``launch_token``, to its
-    handler, whose control connections go on ``resources``, and only after that is
+    With ``handoffs`` to make, ``--hold`` is added to the init's command line.
+    bwrap reports the init's pid before it sets anything up, so the pid does not
+    say that the sandbox exists; the init's byte on the hold does. Only then does
+    :func:`_hand_off` call each socket hatch's handler with its listener and
+    ``launch_token``, each handoff going on ``resources``, and only after that is
     the init told to start the command. A launch that bwrap cannot set up starts no
-    init: its handlers receive nothing, and bwrap reports why, as it does without
-    forwards.
+    init: no handler is called, and bwrap reports why, as it does with no handoff
+    to make.
 
     On any failure, whatever was started is killed before this raises — except an
     init that could not be held, which only killing bwrap can reach: one already
@@ -778,10 +818,10 @@ def _spawn(
             reliably stopped; this install carries no launcher, or it cannot be
             started or reports its own failure; glibc's ``posix_spawn`` forks; the
             profile sets ``host_uid`` and this process is not root; or, with
-            ``forwards``, bwrap neither starts the init nor fails in time.
+            ``handoffs``, bwrap neither starts the init nor fails in time.
         ChildProcessError: If something else in this process reaped bwrap.
-        ConnectionError: If a TCP socket hatch's handler cannot be reached.
-        OSError: If the info pipe or, with ``forwards``, the hold socket cannot be made.
+        Exception: Whatever a handler raises, unchanged.
+        OSError: If the info pipe or, with ``handoffs``, the hold socket cannot be made.
         RuntimeError: If ``cmd[0]`` is not on the launch's ``PATH``.
     """
     _require_init_control()
@@ -799,7 +839,7 @@ def _spawn(
             inherit = [fd for fd in (info_write, seccomp_fd) if fd is not None]
             hold: socket.socket | None = None
             hold_flag: list[str] = []
-            if forwards:
+            if handoffs:
                 hold, inits_end = socket.socketpair()
                 our_ends.enter_context(hold)
                 childs_ends.enter_context(inits_end)
@@ -838,8 +878,8 @@ def _spawn(
                 if (
                     hold is not None
                     and _init_runs(hold)
-                    and _forward_ports(
-                        pid, launch.init_pidfd, forwards, token=launch_token, profile=profile, resources=resources
+                    and _hand_off(
+                        pid, launch.init_pidfd, handoffs, token=launch_token, profile=profile, resources=resources
                     )
                 ):
                     with contextlib.suppress(BrokenPipeError):  # the init was killed meanwhile
@@ -850,36 +890,45 @@ def _spawn(
         return launch
 
 
-def _forward_ports(
+def _hand_off(
     pid: int,
     pidfd: int,
-    forwards: collections.abc.Sequence[tcp.TcpSocketHatch],
+    handoffs: collections.abc.Sequence[_Pending],
     *,
     token: bytes,
     profile: SandboxProfile,
     resources: contextlib.ExitStack,
 ) -> bool:
-    """Open each TCP socket hatch's port in the guest's network namespace and hand its listener to the handler.
+    """Call each socket hatch's handler with its listener for this launch, in the order of the hatches.
+
+    A TCP socket hatch's port is opened first, in the guest's network namespace.
+    Each handoff goes on ``resources``, so closing that ends it.
 
     Returns:
         False if the init has exited, as one killed from outside while it waits
-        does; True once every handler has its listener.
+        does; True once every handler has returned.
 
     Raises:
         IsolationError: If postern-listen fails.
         Exception: Whatever a handler raises, unchanged: a `handlers.to_service`
             one raises ``ConnectionError`` for a service it cannot reach.
     """
-    listeners = _open_ports(pid, pidfd, [f.guest_port for f in forwards], profile=profile)
-    if listeners is None:
-        return False
-    unhanded = collections.deque(listeners)
+    ports = [each.guest_port for each in handoffs if each.guest_port is not None]
+    opened: collections.deque[socket.socket] = collections.deque()
+    if ports:
+        listeners = _open_ports(pid, pidfd, ports, profile=profile)
+        if listeners is None:
+            return False
+        opened.extend(listeners)
     try:
-        for each in forwards:
-            listener = unhanded.popleft()  # the handoff's from here, whatever its handler does
-            resources.enter_context(handlers.handing(each.handler, listener, token, guest_port=each.guest_port))
+        for each in handoffs:
+            # The handoff's from here, whatever its handler does.
+            listener = each.listener if each.listener is not None else opened.popleft()
+            resources.enter_context(
+                handlers.handing(each.handler, listener, token, name=each.name, guest_port=each.guest_port)
+            )
     finally:
-        for listener in unhanded:
+        for listener in opened:
             listener.close()
     return True
 
@@ -1096,26 +1145,6 @@ def _listen_path() -> str:
     return str(_PACKAGED_LISTEN)
 
 
-def _checked_forwards(forwards: collections.abc.Sequence[tcp.TcpSocketHatch]) -> list[tcp.TcpSocketHatch]:
-    """``forwards`` as a list, once each guest port appears at most once and there are not too many.
-
-    Raises:
-        TypeError: If an entry is not a `TcpSocketHatch`.
-        ValueError: On a guest port named twice, or more than postern-listen opens.
-    """
-    checked = list(forwards)
-    for each in checked:
-        if not isinstance(each, tcp.TcpSocketHatch):
-            raise TypeError(f'forwards takes TcpSocketHatch entries, got {each!r}')
-    if len(checked) > _MAX_FORWARDS:
-        raise ValueError(f'at most {_MAX_FORWARDS} forwards, got {len(checked)}')
-    ports = [each.guest_port for each in checked]
-    twice = sorted({port for port in ports if ports.count(port) > 1})
-    if twice:
-        raise ValueError(f'forwards name guest ports more than once: {twice}')
-    return checked
-
-
 def _discard_process(process: _process.Process) -> None:
     process.kill()
     process.close()
@@ -1133,38 +1162,45 @@ def _discard_started(future: asyncio.Future[_process.Process]) -> None:
 
 
 class Sandbox:
-    """A hardened bubblewrap sandbox with optional :class:`Hatch` and :class:`LaunchHatch` channels.
+    """A hardened bubblewrap sandbox, and the hatches that are its only channels out.
 
-    ``hatch`` takes one hatch or a sequence, and defaults to none (no channel is
-    opened). At most one *unnamed* hatch, since that one owns a fixed guest socket
-    path and environment variable. A :class:`LaunchHatch` is served afresh for
-    each launch, from before the guest's command starts until the launch's
-    :class:`~postern.Process` is closed, on a socket in a directory made for that
-    launch: the socket is mode 0600 and owned by the guest's host uid, and the
-    directory is the controller's.
+    ``hatch`` takes one hatch or a sequence of them, of any kind, and defaults to
+    none (no channel is opened). A hatch is configuration: every launch serves it
+    afresh, from before the guest's command starts until the launch's
+    :class:`~postern.Process` is closed, and two launches share nothing of it.
 
-    ``forwards`` lists the TCP ports served in the guest by handlers on the host
-    (:mod:`postern.handlers`). Every launch opens each port from the host and hands
-    its listener to the handler once bwrap has set the sandbox up and before the
-    guest's command starts. A launch that bwrap cannot set up hands over nothing.
+    * A :class:`LaunchHatch` (`postern.grpc.GrpcHatch`) serves the launch itself on
+      a Unix socket. At most one may be *unnamed*, since that one owns a fixed
+      guest socket path and environment variable.
+    * A :class:`ListenerHatch` (`postern.unix.UnixSocketHatch`) is a named Unix
+      socket whose listener is handed to the hatch's handler.
+    * A `postern.tcp.TcpSocketHatch` is a TCP port on the guest's loopback, opened
+      from the host, whose listener is handed to the hatch's handler. At most 64,
+      with distinct ports.
+
+    A Unix socket is bound in a directory made for the launch, which is the
+    controller's: the socket is mode 0600 and owned by the guest's host uid. A
+    handler (:mod:`postern.handlers`) is called once bwrap has set the sandbox up
+    and before the guest's command starts, in the order of the hatches, on the
+    thread postern runs the launch on. A launch that bwrap cannot set up calls
+    none.
     """
 
     def __init__(
         self,
         profile: SandboxProfile | None = None,
         *,
-        hatch: Hatch | LaunchHatch | collections.abc.Sequence[Hatch | LaunchHatch] | None = None,
-        forwards: collections.abc.Sequence[tcp.TcpSocketHatch] = (),
+        hatch: _AnyHatch | collections.abc.Sequence[_AnyHatch] | None = None,
     ) -> None:
         self._profile = profile or SandboxProfile()
         if hatch is None:
-            self._hatches: list[Hatch | LaunchHatch] = []
+            given: collections.abc.Sequence[object] = []
         elif isinstance(hatch, (list, tuple)):
-            self._hatches = list(hatch)
+            given = hatch
         else:
-            self._hatches = [typing.cast('Hatch | LaunchHatch', hatch)]
+            given = [hatch]
+        self._hatches = [_checked_hatch(each) for each in given]
         self._check_hatches()
-        self._forwards = _checked_forwards(forwards)
         _check_host_ids(self._profile)
         bwrap_credentials(self._profile, os.geteuid())  # for its raise: every launch would raise the same
         if self._profile.workspace is not None:
@@ -1176,36 +1212,42 @@ class Sandbox:
             self._own_workspace = True
 
     def _check_hatches(self) -> None:
-        """Reject a hatch set whose guest sockets, env vars or host paths collide.
+        """Reject a hatch set whose guest sockets, env vars or ports collide.
 
         Checked on the *derived* artefacts rather than the names, because distinct
         names still collide once derived, and each collision is a silent capability
-        swap: a ``GrpcHatch`` and ``UnixSocketHatch(name='hatch')`` both land on
-        ``/run/postern/hatch.sock`` where the later bind shadows the earlier;
-        ``.upper()`` collides ``repo`` and ``REPO`` on ``POSTERN_HATCH_REPO``; and
-        one ``socket_path`` shared by two hatches aliases whichever ``start()``
-        bound last. The unnamed hatch is capped at one for the same reason. A
-        hatch served per launch has no host path to share: its socket is named
-        for its guest socket, in the launch's own directory.
+        swap: a ``GrpcHatch`` and ``UnixSocketHatch('hatch', ...)`` both land on
+        ``/run/postern/hatch.sock`` where the later bind shadows the earlier, and
+        ``.upper()`` collides ``repo`` and ``REPO`` on ``POSTERN_HATCH_REPO``. The
+        unnamed hatch is capped at one for the same reason. No two hatches share a
+        host path: each socket is named for its guest socket, in the launch's own
+        directory.
 
         Raises:
-            ValueError: On a second unnamed hatch, or any derived collision.
+            ValueError: On a second unnamed hatch, any derived collision, a guest
+                port named twice, or more TCP socket hatches than postern-listen
+                opens.
         """
-        if sum(_guest_name(h) is None for h in self._hatches) > 1:
+        bound = [each for each in self._hatches if not isinstance(each, tcp.TcpSocketHatch)]
+        if sum(_guest_name(h) is None for h in bound) > 1:
             raise ValueError('a sandbox takes at most one unnamed hatch (e.g. GrpcHatch); name the rest')
         for label, derive in (
             ('guest socket paths', lambda h: _hatch_paths(h)[0]),
             ('guest environment variables', lambda h: _hatch_paths(h)[1]),
         ):
-            self._reject_duplicates(self._hatches, label, derive)
-        shared = [typing.cast('Hatch', h) for h in self._hatches if _per_launch(h) is None]
-        self._reject_duplicates(shared, 'host socket paths', lambda h: os.fspath(typing.cast('Hatch', h).socket_path))
+            self._reject_duplicates(bound, label, derive)
+        ports = [each.guest_port for each in self._hatches if isinstance(each, tcp.TcpSocketHatch)]
+        if len(ports) > _MAX_PORTS:
+            raise ValueError(f'at most {_MAX_PORTS} TCP socket hatches, got {len(ports)}')
+        twice = sorted({port for port in ports if ports.count(port) > 1})
+        if twice:
+            raise ValueError(f'TCP socket hatches name guest ports more than once: {twice}')
 
     @staticmethod
     def _reject_duplicates(
-        hatches: collections.abc.Sequence[Hatch | LaunchHatch],
+        hatches: collections.abc.Sequence[_BoundHatch],
         label: str,
-        derive: collections.abc.Callable[[Hatch | LaunchHatch], str],
+        derive: collections.abc.Callable[[_BoundHatch], str],
     ) -> None:
         """Raise if two of ``hatches`` derive the same value."""
         seen: dict[str, list[str]] = {}
@@ -1217,23 +1259,28 @@ class Sandbox:
             detail = '; '.join(f'{value!r} <- {sorted(names)}' for value, names in sorted(clashes.items()))
             raise ValueError(f'hatches must not share {label}: {detail}')
 
-    def _serve_hatches(self, resources: contextlib.ExitStack, launch_token: bytes) -> list[str]:
-        """Start every hatch serving one launch, and say where each one's socket is on the host.
+    def _serve_hatches(
+        self, resources: contextlib.ExitStack, launch_token: bytes
+    ) -> tuple[list[tuple[_BoundHatch, str]], list[_Pending]]:
+        """Bind every hatch's Unix socket for one launch, and start those that serve themselves.
 
-        A hatch served per launch binds in a directory made for the launch, mode
-        0700 and the controller's. Each socket there is then made mode 0600 and
-        owned by the guest's host uid, the one uid that must connect to it. Only
-        once every socket is restricted is the directory opened to traversal, and
-        only when bwrap runs at another uid than the controller and so has to
-        traverse it; the sockets are not listed to it, and their modes guard them.
+        Each socket is bound in a directory made for the launch, mode 0700 and the
+        controller's. It is then made mode 0600 and owned by the guest's host uid,
+        the one uid that must connect to it. Only once every socket is restricted
+        is the directory opened to traversal, and only when bwrap runs at another
+        uid than the controller and so has to traverse it; the sockets are not
+        listed to it, and their modes guard them.
 
         Args:
-            resources: Takes each serving context and the directory's removal, so
-                closing it stops the hatches and then removes the directory.
-            launch_token: Given to each hatch served per launch.
+            resources: Takes each serving context, each listener and the
+                directory's removal, so closing it stops the hatches and then
+                removes the directory.
+            launch_token: Given to each hatch that serves the launch itself.
 
         Returns:
-            The host path of each hatch's socket, in the order of the hatches.
+            Each hatch that has a Unix socket with that socket's path on the host,
+            and the handoffs to make once bwrap has set the sandbox up, both in the
+            order of the hatches.
 
         Raises:
             OSError: If a socket's path in the launch's directory would not fit in
@@ -1241,13 +1288,11 @@ class Sandbox:
         """
         drop_to = self._profile.host_uid  # set only under a root controller, whose bwrap then runs at it
         directory: str | None = None
-        sockets: list[str] = []
+        sockets: list[tuple[_BoundHatch, str]] = []
+        handoffs: list[_Pending] = []
         for hatch in self._hatches:
-            per_launch = _per_launch(hatch)
-            if per_launch is None:
-                shared = typing.cast('Hatch', hatch)
-                resources.enter_context(shared.accepting())
-                sockets.append(os.fspath(shared.socket_path))
+            if isinstance(hatch, tcp.TcpSocketHatch):
+                handoffs.append(_Pending(hatch.handler, guest_port=hatch.guest_port))
                 continue
             if directory is None:
                 directory = tempfile.mkdtemp(prefix='postern-')  # mode 0700
@@ -1260,30 +1305,42 @@ class Sandbox:
                     f'point TMPDIR at a shorter directory than {os.path.dirname(directory)}',
                     path,
                 )
-            resources.enter_context(per_launch.serving(path, launch_token))
+            per_launch = _per_launch(hatch)
+            if per_launch is not None:
+                resources.enter_context(per_launch.serving(path, launch_token))
+            else:
+                handed = typing.cast('ListenerHatch', hatch)
+                listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                resources.callback(listener.close)  # for a launch that fails before the handoff takes it
+                listener.bind(path)
+                listener.listen(handed.backlog)
+                handoffs.append(_Pending(handed.handler, name=handed.guest_name, listener=listener))
             os.chmod(path, 0o600)
             if drop_to is not None:
                 os.chown(path, drop_to, -1)
-            sockets.append(path)
+            sockets.append((hatch, path))
         if directory is not None and drop_to is not None:
             os.chmod(directory, 0o711)  # noqa: S103 — traversal only, for a bwrap at host_uid
-        return sockets
+        return sockets, handoffs
 
-    def _hatch_wiring(self, sockets: collections.abc.Sequence[str]) -> tuple[list[str], dict[str, str]]:
-        """The bwrap binds and guest env for every configured hatch.
+    @staticmethod
+    def _hatch_wiring(
+        sockets: collections.abc.Sequence[tuple[_BoundHatch, str]],
+    ) -> tuple[list[str], dict[str, str]]:
+        """The bwrap binds and guest env for every hatch that has a Unix socket.
 
         Args:
-            sockets: Each hatch's socket on the host, as :meth:`_serve_hatches` returns them.
+            sockets: Each such hatch with its socket on the host, as :meth:`_serve_hatches` returns them.
         """
         binds: list[str] = []
         env: dict[str, str] = {}
-        for hatch, socket_path in zip(self._hatches, sockets, strict=True):
+        for hatch, socket_path in sockets:
             guest_path, env_var = _hatch_paths(hatch)
             # Read-only: connect() writes nothing to the mount, and a guest whose kernel uid
             # owns the socket could otherwise chmod or chown it.
             binds += ['--ro-bind', socket_path, guest_path]
             env[env_var] = guest_path
-        if any(_wants_connector(h) for h in self._hatches):
+        if any(_wants_connector(hatch) for hatch, _ in sockets):
             binds += ['--ro-bind', _CONNECT_SRC, GUEST_CONNECT]
             env['POSTERN_CONNECT'] = GUEST_CONNECT
         return binds, env
@@ -1312,14 +1369,16 @@ class Sandbox:
         resources: contextlib.ExitStack,
         setenv: dict[str, str] | None = None,
         extra_binds: list[str] | None = None,
+        handoffs: collections.abc.Sequence[_Pending] = (),
         launch_token: bytes,
     ) -> _process.Process:
         """Launch ``argv`` under bwrap and hand back the running :class:`Process`.
 
-        ``resources`` (the hatches' serving contexts) passes to the Process, which
-        closes it when the run is closed; on any failure it is closed here. The
-        launch runs whole on a thread of its own, through to the Process that owns
-        it, so an interrupt cannot leave a guest between the two.
+        ``resources`` (the hatches' serving contexts and handoffs) passes to the
+        Process, which closes it when the run is closed; on any failure it is
+        closed here. The launch runs whole on a thread of its own, through to the
+        Process that owns it, so an interrupt cannot leave a guest between the
+        two; that thread is the one each of ``handoffs`` is made on.
         """
         job = _Job(
             functools.partial(
@@ -1327,6 +1386,7 @@ class Sandbox:
                 argv,
                 setenv=setenv,
                 extra_binds=extra_binds,
+                handoffs=handoffs,
                 launch_token=launch_token,
                 resources=resources,
             ),
@@ -1344,6 +1404,7 @@ class Sandbox:
         *,
         setenv: dict[str, str] | None,
         extra_binds: list[str] | None,
+        handoffs: collections.abc.Sequence[_Pending],
         launch_token: bytes,
         resources: contextlib.ExitStack,
     ) -> _process.Process:
@@ -1370,7 +1431,7 @@ class Sandbox:
                 argv,
                 seccomp_fd=None if seccomp is None else seccomp.fileno(),
                 profile=self._profile,
-                forwards=self._forwards,
+                handoffs=handoffs,
                 launch_token=launch_token,
                 resources=resources,
             )
@@ -1440,17 +1501,17 @@ class Sandbox:
             code: ``POSTERN_CODE`` when ``work_argv`` runs the shim
                 (:meth:`run_python`); ``None`` for an arbitrary program, which reads
                 its own input.
-            launch_token: What each TCP socket hatch's handler receives with this launch's
-                listener (`handlers.Handoff.token`), and what each hatch served
-                per launch is served with.
+            launch_token: What each socket hatch's handler receives with this launch's
+                listener (`handlers.Handoff.token`), and what each hatch that
+                serves the launch itself is served with.
 
         Returns:
             The running process, which owns the hatches' serving contexts.
 
         Raises:
             IsolationError: If there is no guest init to launch.
-            OSError: If a per-launch hatch's socket path would not fit in a
-                ``sockaddr_un``, as under a deep ``TMPDIR``.
+            OSError: If a hatch's socket path would not fit in a ``sockaddr_un``,
+                as under a deep ``TMPDIR``.
             TypeError: If ``launch_token`` is not bytes.
             ValueError: If ``launch_token`` is longer than `handlers.MAX_TOKEN`.
         """
@@ -1469,7 +1530,8 @@ class Sandbox:
         entrypoint = [_GUEST_INIT, *limits, '--', *work_argv]
         stack = contextlib.ExitStack()
         try:
-            hatch_binds, hatch_env = self._hatch_wiring(self._serve_hatches(stack, launch_token))
+            sockets, handoffs = self._serve_hatches(stack, launch_token)
+            hatch_binds, hatch_env = self._hatch_wiring(sockets)
         except BaseException:
             stack.close()
             raise
@@ -1478,6 +1540,7 @@ class Sandbox:
             resources=stack,
             setenv={**env, **hatch_env},
             extra_binds=hatch_binds + binds,
+            handoffs=handoffs,
             launch_token=launch_token,
         )
 
@@ -1496,11 +1559,11 @@ class Sandbox:
         in-guest relay.
 
         ``launch_token``, at most `handlers.MAX_TOKEN` bytes, is a name the caller
-        chose for the launch. With ``forwards``, each handler receives it with
-        this launch's listener, as `handlers.Handoff.token`, so a handler serving
-        several launches can tell them apart. A `postern.grpc.GrpcHatch` calls
-        each servicer factory with it, to make this launch's servicer. A sandbox
-        with neither takes a token and sends it nowhere.
+        chose for the launch. Each socket hatch's handler receives it with this
+        launch's listener, as `handlers.Handoff.token`, so whatever serves several
+        launches can tell them apart. A `postern.grpc.GrpcHatch` calls each
+        servicer factory with it, to make this launch's servicer. A sandbox with
+        no hatch takes a token and sends it nowhere.
         """
         return self.start(argv, launch_token=launch_token).communicate(timeout, max_output=max_output)
 
@@ -1612,18 +1675,18 @@ class Sandbox:
 
         The trivial launch is the init's own ``--version``, run inside the sandbox,
         and its answer must be this postern's version, as must the launcher's. With
-        ``forwards``, the port opener's must too, and the trivial launch forwards
-        the ports like any other: each handler's control socket must take a
-        connection, and the handler receives one handoff that ends at once, with
-        an empty token. It serves the hatches like any other too: a
-        `postern.grpc.GrpcHatch`'s servicer factories are called, with an empty
-        token.
+        a TCP socket hatch, the port opener's must too. The trivial launch serves
+        the hatches like any other, with an empty token: each socket hatch's
+        handler is called with a handoff that ends at once, so the service a
+        `handlers.to_service` one names must take a connection, and a
+        `postern.grpc.GrpcHatch`'s servicer factories are called.
 
         Raises:
             IsolationError: If ``seccomp`` is disabled in the profile, there is no
                 guest init or launcher, the trivial launch fails, or the init, the
                 launcher or the port opener was built from another postern version.
-            ConnectionError: If a TCP socket hatch's handler cannot be reached.
+            Exception: Whatever a handler raises, unchanged: ``ConnectionError``
+                from a `handlers.to_service` one whose service cannot be reached.
             ChildProcessError: If something else in this process reaped a
                 launch's child.
         """
@@ -1651,7 +1714,7 @@ class Sandbox:
                 f'launcher {launcher} was built from postern {reported}, not {postern.__version__}; '
                 'rebuild it with `python -m postern.build_init --in-place`'
             )
-        if self._forwards:
+        if any(isinstance(each, tcp.TcpSocketHatch) for each in self._hatches):
             _verify_listen(timeout)
         # The init itself, inside the sandbox, where every launch runs it and nowhere
         # else: it needs nothing from the rootfs (a rootfs need not carry Python).

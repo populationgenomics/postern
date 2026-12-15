@@ -20,7 +20,8 @@ gates the host opens.
   reach: its environment, its descriptors, its credentials. Usually a threaded
   server, at any uid, root included. A **GrpcHatch**'s servicers run in it. The
   *host* is the side of the wall it is on, the namespaces outside the sandbox,
-  which holds other processes too: a **TcpSocketHatch**'s handler is one.
+  which holds other processes too: a **service** a socket hatch is handed to
+  is one.
 
 - **Guest uid, host uid** — the two uids every guest process has. `guest_uid` is
   the one inside the sandbox's user namespace, which the guest sees (`65534` by
@@ -47,13 +48,12 @@ gates the host opens.
 
 - **Hatch** — a gate through the wall: a socket the guest connects to and the
   host serves, the guest's only kind of channel to the outside. The security
-  boundary is not a permission flag but *what the hatch exposes*. Three kinds.
-  `GrpcHatch` and `UnixSocketHatch` are Unix sockets the Sandbox binds in, given
-  as `hatch=`. A `GrpcHatch` is a `LaunchHatch`: configuration, served afresh
-  for each launch (`serving(socket_path, launch_token)`). A `UnixSocketHatch`
-  is a `Hatch`: it serves every launch on one socket of its own
-  (`socket_path`, `accepting()`). `TcpSocketHatch` is a TCP port on the guest's
-  loopback, given as `forwards=`.
+  boundary is not a permission flag but *what the hatch exposes*. Three kinds,
+  all given as `hatch=` and all configuration: every launch serves a hatch
+  afresh, and two launches share nothing of it. A `GrpcHatch` serves the launch
+  itself (`LaunchHatch`: `serving(socket_path, launch_token)`). A
+  `UnixSocketHatch` (`ListenerHatch`) and a `TcpSocketHatch` are **socket
+  hatches**: postern makes the listener and a **handler** serves it.
 
 - **GrpcHatch** — the gRPC adapter of the Hatch seam. Serves host-provided
   servicers over a Unix domain socket bound into the sandbox, gated by a method
@@ -64,29 +64,48 @@ gates the host opens.
   running. A servicer is one object for every launch, or made per
   launch by a factory called with the launch token. Requires the `grpc` extra.
 
-- **Socket directory** — where the sockets of the hatches served per launch are
-  bound: one directory per launch under `TMPDIR`, the controller's, mode 0700.
-  Each socket in it is `<name>.sock`, mode 0600 and owned by the guest's **host
-  uid**, and bound into the guest read-only. Only when bwrap drops to another
-  uid is the directory opened to traversal (0711), once its sockets are
-  restricted. Removed when the launch's **Process** is closed.
+- **Socket directory** — where a launch's Unix sockets are bound, a `GrpcHatch`'s
+  and a `UnixSocketHatch`'s alike: one directory per launch under `TMPDIR`, the
+  controller's, mode 0700. Each socket in it is `<name>.sock`, mode 0600 and
+  owned by the guest's **host uid**, and bound into the guest read-only. Only
+  when bwrap drops to another uid is the directory opened to traversal (0711),
+  once its sockets are restricted. Removed when the launch's **Process** is
+  closed.
 
-- **UnixSocketHatch** — the raw-stream adapter of the Hatch seam. One socket per
-  resource; per accepted connection a handler decides whether its bytes are
-  spliced to a host-side subprocess's stdio. Named, so a sandbox carries several
-  (`$POSTERN_HATCH_<NAME>`). Stdlib-only.
+- **UnixSocketHatch** — a named Unix socket in the guest (`name`, `handler`): a
+  raw byte stream, one socket per resource, so a sandbox carries several
+  (`$POSTERN_HATCH_<NAME>`). Each launch binds it in the **socket directory**
+  before bwrap starts. Stdlib-only.
 
-- **TcpSocketHatch** — a TCP port on the guest's loopback served by a **handler**, a
-  host process the caller runs. Per launch postern opens the port inside the
-  guest's network namespace from the host (the **port opener**, `postern-listen`,
-  `_listen.c`) and hands the listening socket to the handler over its **control
-  socket** (`Receiver`), once bwrap has set the sandbox up: a launch it cannot set
-  up hands over nothing. The handler accepts on it directly, so no byte passes
-  through postern or the guest; the launch's end reaches the handler as its control
-  connection closing (`Handoff`). A launch can carry a **launch token**, which
-  the caller chooses and every handler receives with that launch's listener: a
-  name for the launch, not a credential. For tools that speak TCP and cannot dial
-  a Unix socket. Stdlib-only.
+- **TcpSocketHatch** — a TCP port on the guest's loopback (`guest_port`,
+  `handler`). Per launch postern opens the port inside the guest's network
+  namespace from the host (the **port opener**, `postern-listen`, `_listen.c`),
+  once bwrap has set the sandbox up. For tools that speak TCP and cannot dial a
+  Unix socket. Stdlib-only.
+
+- **Handler** — what serves a socket hatch: a callable postern calls once per
+  launch with that launch's **handoff**, after bwrap has set the sandbox up and
+  before the guest's command starts (the init's `--hold`), on the thread the
+  launch runs on. It returns promptly; raising fails the launch unchanged; a
+  launch bwrap cannot set up calls none. `postern.handlers` ships three, named
+  for where a connection is served: `to_service` (another process), `to_stdio`
+  and `to_stdio_of` (a command per connection, the connection as its stdin and
+  stdout), `on_thread` (a function per connection, on a thread in the
+  controller). No byte passes through postern or the guest.
+
+- **Handoff** — one launch's listener for one socket hatch (`Handoff`): the
+  listening socket, the hatch's name or guest port, the **launch token**, and a
+  control connection that hangs up when the launch ends. The one a handler is
+  called with is postern's, closed when the launch's **Process** is closed,
+  which first stops accepting, shuts down open connections, reaps their
+  commands, and waits up to 5 seconds for the launch's threads. A **service**
+  (the process `to_service` hands a listener to, over its **control socket**)
+  takes its own from a `Receiver` and owns it.
+
+- **Launch token** — up to 256 bytes the caller gives a launch
+  (`launch_token=`): a name for the launch, not a credential. Every handler
+  receives it with the launch's listener, and a `GrpcHatch` servicer factory is
+  called with it.
 
 - **Allowlist** — the capability grant. The exact `/package.Service/Method`
   names the guest may call through the hatch; everything else is
@@ -125,7 +144,7 @@ gates the host opens.
   work's exit status. It is the **C init** (`_init.c`), a static program: no
   interpreter needed, signals forwarded to the whole process group, contract in its
   argv (`--nproc`, `--as`, `--hold`, `-- argv...`). With `--hold` it tells the host
-  that it runs, which is how a launch with forwards learns that bwrap has set the
+  that it runs, which is how a launch with a socket hatch learns that bwrap has set the
   sandbox up, and starts the work only once the host answers. The Linux wheels carry it, built by
   `setup.py` and stamped with the postern version `verify()` checks it against;
   an editable install builds it with `python -m postern.build_init --in-place`.

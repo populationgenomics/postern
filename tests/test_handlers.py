@@ -40,9 +40,9 @@ def test_a_handler_that_is_not_callable_is_refused_and_pointed_at_to_service(han
         TcpSocketHatch(8080, handler)
 
 
-def test_forwards_take_only_tcp_socket_hatches():
-    with pytest.raises(TypeError, match='TcpSocketHatch'):
-        Sandbox(forwards=[(8080, '/x.sock')])  # pyright: ignore[reportArgumentType]
+def test_a_sandbox_takes_only_hatches():
+    with pytest.raises(TypeError, match='a GrpcHatch, a UnixSocketHatch or a TcpSocketHatch'):
+        Sandbox(hatch=[(8080, '/x.sock')])  # pyright: ignore[reportArgumentType]
 
 
 @contextlib.contextmanager
@@ -347,17 +347,17 @@ def test_a_handoff_carries_the_token_it_was_sent_with(tmp_path: pathlib.Path, to
         assert handoff.guest_port == 8080
 
 
-@pytest.mark.parametrize('with_forwards', [True, False], ids=['forwards', 'no-forwards'])
+@pytest.mark.parametrize('with_a_hatch', [True, False], ids=['hatch', 'no-hatch'])
 @pytest.mark.parametrize(
     ('token', 'error'),
     [('launch-17', TypeError), (bytearray(b'launch-17'), TypeError), (bytes(257), ValueError)],
     ids=['str', 'bytearray', 'too-long'],
 )
 def test_a_launch_refuses_a_bad_token_before_it_starts(
-    tmp_path: pathlib.Path, token: object, error: type[Exception], with_forwards: bool
+    tmp_path: pathlib.Path, token: object, error: type[Exception], with_a_hatch: bool
 ):
-    forwards = [TcpSocketHatch(8080, to_service(tmp_path / 'never-bound.sock'))] if with_forwards else []
-    with Sandbox(SandboxProfile(), forwards=forwards) as sandbox, pytest.raises(error, match='launch token'):
+    hatches = [TcpSocketHatch(8080, to_service(tmp_path / 'never-bound.sock'))] if with_a_hatch else []
+    with Sandbox(SandboxProfile(), hatch=hatches) as sandbox, pytest.raises(error, match='launch token'):
         sandbox.start(['true'], launch_token=token)  # pyright: ignore[reportArgumentType]
 
 

@@ -46,7 +46,7 @@ from concurrent import futures
 
 import grpc
 
-from postern import _log
+from postern import _log, _threads
 
 log = logging.getLogger(__name__)
 
@@ -188,7 +188,7 @@ class GrpcHatch:
             finally:
                 # grpc never shuts down the pool it is given. An idle worker ends at once.
                 pool.shutdown(wait=False, cancel_futures=True)
-            running = _outliving(workers, deadline)
+            running = _threads.outliving(workers, deadline)
             if not stopped:
                 log.warning('grpc hatch at %s had not stopped after %g s', socket_path, _STOP_TIMEOUT)
             elif running:
@@ -200,14 +200,3 @@ class GrpcHatch:
                 )
             elif started:
                 log.info('grpc hatch at %s stopped', socket_path)
-
-
-def _outliving(workers: list[threading.Thread], deadline: float) -> int:
-    """Wait until ``deadline`` for ``workers`` to end, and count those that have not.
-
-    The calling thread is left out: a servicer method that closes its own launch cannot wait for itself.
-    """
-    others = [worker for worker in tuple(workers) if worker is not threading.current_thread()]
-    for worker in others:
-        worker.join(max(0.0, deadline - time.monotonic()))
-    return sum(worker.is_alive() for worker in others)

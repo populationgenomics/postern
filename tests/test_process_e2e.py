@@ -360,38 +360,41 @@ def test_an_interrupted_start_leaves_no_guest(sandbox, monkeypatch):
 
 
 class _RecordingHatch:
-    """A hatch that only records whether it is serving.
+    """A hatch that only records whether it is serving a launch.
 
-    A class rather than a generator context manager: a generator is closed when it
-    is garbage-collected, which would end a leaked serving context by accident.
+    Its serving context is a class rather than a generator context manager: a
+    generator is closed when it is garbage-collected, which would end a leaked
+    serving context by accident.
     """
 
     guest_name = 'recording'
 
-    def __init__(self, path: pathlib.Path) -> None:
-        self.socket_path = str(path)
-        self.serving = False
+    def __init__(self) -> None:
+        self.is_serving = False
 
-    def accepting(self) -> _RecordingHatch:
+    def serving(self, socket_path: str, launch_token: bytes) -> _RecordingHatch:
+        assert launch_token == b''
+        pathlib.Path(socket_path).touch()
         return self
 
     def __enter__(self) -> None:
-        pathlib.Path(self.socket_path).touch()
-        self.serving = True
+        self.is_serving = True
 
     def __exit__(self, *_exc: object) -> None:
-        self.serving = False
+        self.is_serving = False
 
 
-def test_a_start_failing_before_bwrap_stops_serving_the_hatches(tmp_path, monkeypatch):
+def test_a_start_failing_before_bwrap_stops_serving_the_hatches(monkeypatch):
     def broken_install() -> typing.NoReturn:
         raise RuntimeError('seccomp filter is missing')
 
-    hatch = _RecordingHatch(tmp_path / 'recording.sock')
-    monkeypatch.setattr(_seccomp, 'load_filter', broken_install)
-    with pytest.raises(RuntimeError, match='seccomp filter is missing'):
-        Sandbox(hatch=hatch).start(['true'])
-    assert not hatch.serving
+    hatch = _RecordingHatch()
+    served = []
+    monkeypatch.setattr(_seccomp, 'load_filter', lambda: served.append(hatch.is_serving) or broken_install())
+    with Sandbox(hatch=hatch) as sandbox, pytest.raises(RuntimeError, match='seccomp filter is missing'):
+        sandbox.start(['true'])
+    assert served == [True], 'the hatch was serving when the start failed'
+    assert not hatch.is_serving
 
 
 def test_a_slow_launch_does_not_hold_up_another(sandbox, monkeypatch):
