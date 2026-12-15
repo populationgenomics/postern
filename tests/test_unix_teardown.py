@@ -27,6 +27,7 @@ from collections.abc import Callable, Iterator
 
 import pytest
 
+from postern import _stdio
 from postern.handlers import Process, Stream, to_stdio, to_stdio_of
 
 _HEARTBEAT_STALE_AFTER = 3.0
@@ -141,6 +142,21 @@ def test_a_verdict_returned_as_the_launch_ends_is_still_reaped(serve, caplog: py
     assert _wait_until(lambda: not _alive(proc.pid)), f'the refusal abandoned pid {proc.pid}'
     # The refusal, not a teardown of a verdict already tracked: that one logs nothing.
     assert 'the launch ended with a connection in flight on hatch r' in caplog.text
+
+
+def test_a_verdict_refused_as_the_launch_ends_is_reaped_outside_the_bookkeeping_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Reaping waits up to grace, and the lock is what every other connection's thread and the launch's end take.
+    commands = _stdio.Commands(lambda _stream: None, hatch='r', token=b'', grace=0.5)
+    locked: list[bool] = []
+    monkeypatch.setattr(_stdio, '_dispose', lambda _verdict, _grace: locked.append(commands._lock.locked()))
+    ours, theirs = socket.socketpair()
+    with ours, theirs:
+        commands.stop(ours)
+        with pytest.raises(ConnectionAbortedError, match='the launch has ended'):
+            commands._track(ours, None)
+    assert locked == [False, False]
 
 
 def _alive(pid: int) -> bool:

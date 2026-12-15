@@ -513,11 +513,13 @@ class Commands:
 
     def _track(self, conn: socket.socket, verdict: Process | None) -> None:
         with self._lock:
-            if self._stopping:
-                # stop() already ran; do not let a verdict slip past its teardown.
-                _dispose(verdict, self._grace)
-                raise ConnectionAbortedError('the launch has ended')
-            self._live[conn] = verdict
+            stopping = self._stopping
+            if not stopping:
+                self._live[conn] = verdict
+        if stopping:
+            # stop() already ran; do not let a verdict slip past its teardown. Outside the lock: reaping waits.
+            _dispose(verdict, self._grace)
+            raise ConnectionAbortedError('the launch has ended')
 
     def _untrack(self, conn: socket.socket) -> None:
         with self._lock:
