@@ -7,8 +7,8 @@ base system directories plus one writable workspace, `--cap-drop ALL`,
 init, PID 1 of its namespace: the static C init installed with postern, which
 adds the ``RLIMIT_NPROC`` fork-bomb backstop and reaps the guest's orphans. The
 guest's only channels to the outside are
-the `Hatch` sockets the caller binds in and the `postern.tcp.TcpSocketHatch`
-ports it serves from the host.
+the `Hatch` and `LaunchHatch` sockets the caller binds in and the
+`postern.tcp.TcpSocketHatch` ports it serves from the host.
 
 The base system directories come from the host by default, or from a curated
 ``rootfs`` directory assembled at image-build time, which hides the host userland
@@ -25,6 +25,7 @@ import asyncio
 import collections.abc
 import contextlib
 import dataclasses
+import errno
 import functools
 import json
 import os
@@ -1132,7 +1133,7 @@ def _discard_started(future: asyncio.Future[_process.Process]) -> None:
 
 
 class Sandbox:
-    """A hardened bubblewrap sandbox with optional :class:`Hatch` channels.
+    """A hardened bubblewrap sandbox with optional :class:`Hatch` and :class:`LaunchHatch` channels.
 
     ``hatch`` takes one hatch or a sequence, and defaults to none (no channel is
     opened). At most one *unnamed* hatch, since that one owns a fixed guest socket
@@ -1179,7 +1180,7 @@ class Sandbox:
 
         Checked on the *derived* artefacts rather than the names, because distinct
         names still collide once derived, and each collision is a silent capability
-        swap: ``GrpcHatch()`` and ``UnixSocketHatch(name='hatch')`` both land on
+        swap: a ``GrpcHatch`` and ``UnixSocketHatch(name='hatch')`` both land on
         ``/run/postern/hatch.sock`` where the later bind shadows the earlier;
         ``.upper()`` collides ``repo`` and ``REPO`` on ``POSTERN_HATCH_REPO``; and
         one ``socket_path`` shared by two hatches aliases whichever ``start()``
@@ -1233,8 +1234,12 @@ class Sandbox:
 
         Returns:
             The host path of each hatch's socket, in the order of the hatches.
+
+        Raises:
+            OSError: If a socket's path in the launch's directory would not fit in
+                a ``sockaddr_un``, as under a deep ``TMPDIR``.
         """
-        drop_to = self._profile.host_uid if bwrap_credentials(self._profile, os.geteuid()) else None
+        drop_to = self._profile.host_uid  # set only under a root controller, whose bwrap then runs at it
         directory: str | None = None
         sockets: list[str] = []
         for hatch in self._hatches:
@@ -1248,6 +1253,13 @@ class Sandbox:
                 directory = tempfile.mkdtemp(prefix='postern-')  # mode 0700
                 resources.callback(shutil.rmtree, directory, ignore_errors=True)
             path = os.path.join(directory, os.path.basename(_hatch_paths(hatch)[0]))
+            if len(os.fsencode(path)) >= _SUN_PATH_MAX:
+                raise OSError(
+                    errno.ENAMETOOLONG,
+                    f'a hatch socket path must fit in {_SUN_PATH_MAX} bytes; '
+                    f'point TMPDIR at a shorter directory than {os.path.dirname(directory)}',
+                    path,
+                )
             resources.enter_context(per_launch.serving(path, launch_token))
             os.chmod(path, 0o600)
             if drop_to is not None:
@@ -1437,6 +1449,8 @@ class Sandbox:
 
         Raises:
             IsolationError: If there is no guest init to launch.
+            OSError: If a per-launch hatch's socket path would not fit in a
+                ``sockaddr_un``, as under a deep ``TMPDIR``.
             TypeError: If ``launch_token`` is not bytes.
             ValueError: If ``launch_token`` is longer than `handlers.MAX_TOKEN`.
         """
@@ -1527,7 +1541,7 @@ class Sandbox:
         The init's child execs ``profile.python`` on the shim to run ``code``, and
         the shim applies ``RLIMIT_AS`` once that interpreter is up.
 
-        Each configured :class:`Hatch` binds its own UDS in. The unnamed hatch
+        Each configured hatch binds its own UDS in. The unnamed hatch
         exports its path as ``POSTERN_HATCH``, a named one as
         ``POSTERN_HATCH_<NAME>``; the client library that dials it comes from the
         guest's bound environment.

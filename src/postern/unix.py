@@ -593,7 +593,7 @@ class UnixSocketHatch:
     """Serve a raw bidirectional stream over the sandbox UDS, per-connection.
 
     Conforms to postern's ``Hatch`` protocol (``socket_path`` + ``accepting()``), so
-    it drops into ``Sandbox(hatch=...)`` where a `GrpcHatch` would. It is a **named
+    it drops into ``Sandbox(hatch=...)`` beside a `GrpcHatch`. It is a **named
     dial** hatch: the guest reaches it as an ordinary file at
     ``/run/postern/<name>.sock``, exported as ``$POSTERN_HATCH_<NAME>``, so a sandbox
     can carry several — one per resource. Reused across many runs: serves once on
@@ -686,11 +686,11 @@ class UnixSocketHatch:
         """The environment variable naming this hatch's socket inside the sandbox."""
         return _sandbox.guest_env_var(self._name)
 
-    # -- serving lifecycle (mirrors GrpcHatch) ------------------------------- #
+    # -- serving lifecycle --------------------------------------------------- #
     def start(self) -> None:
         """Start serving. Idempotent while open; raises once :meth:`close` has run.
 
-        ``close()`` is **terminal**, matching `GrpcHatch`: it shuts the thread pool
+        ``close()`` is **terminal**: it shuts the thread pool
         down for good, so construct a new hatch rather than restarting this one.
         """
         if self._closed:

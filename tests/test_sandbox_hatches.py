@@ -7,9 +7,11 @@ suites.
 """
 
 import contextlib
+import errno
 import os
 import socket
 import stat
+import tempfile
 
 import pytest
 
@@ -220,12 +222,26 @@ def test_a_hatch_that_cannot_serve_stops_the_ones_before_it():
             yield
 
     first = _FakePerLaunchHatch()
-    with Sandbox(hatch=[first, _Unservable()]) as sandbox:
-        launch = contextlib.ExitStack()
-        with pytest.raises(OSError, match='cannot serve'):
-            sandbox._serve_hatches(launch, b'')
-        launch.close()
+    with (
+        Sandbox(hatch=[first, _Unservable()]) as sandbox,
+        contextlib.ExitStack() as launch,
+        pytest.raises(OSError, match='cannot serve'),
+    ):
+        sandbox._serve_hatches(launch, b'')
     assert not os.path.exists(os.path.dirname(first.served[0][0]))
+
+
+def test_a_socket_path_too_long_to_bind_fails_the_launch_and_names_tmpdir(tmp_path, monkeypatch):
+    deep = tmp_path / ('d' * 100)
+    deep.mkdir()
+    monkeypatch.setattr(tempfile, 'tempdir', str(deep))
+    hatch = _FakePerLaunchHatch()
+    with Sandbox(hatch=hatch) as sandbox:
+        with contextlib.ExitStack() as launch, pytest.raises(OSError, match='point TMPDIR at a shorter directory') as e:
+            sandbox._serve_hatches(launch, b'')
+        assert e.value.errno == errno.ENAMETOOLONG
+    assert hatch.served == []
+    assert os.listdir(deep) == []
 
 
 def test_per_launch_hatches_cannot_share_a_guest_socket():

@@ -279,18 +279,18 @@ def test_workspace_del_cannot_raise_even_if_logging_does(tmp_path, monkeypatch):
 @pytest.mark.parametrize('method', ['start', 'close'])
 def test_each_hatch_logs_its_lifecycle_at_info(caplog, method):
     grpc_hatch = GrpcHatch(allowlist=set())
-    stream_hatch = UnixSocketHatch(_refusing, name='life')
+    unix_hatch = UnixSocketHatch(_refusing, name='life')
     directory = tempfile.mkdtemp(prefix='postern-')  # short: pytest's tmp_path can outgrow a sockaddr_un
     try:
         with contextlib.ExitStack() as launch, caplog.at_level(logging.INFO, logger='postern'):
             launch.enter_context(grpc_hatch.serving(f'{directory}/hatch.sock', b''))
-            stream_hatch.start()
+            unix_hatch.start()
             if method == 'close':
                 launch.close()
-                stream_hatch.close()
+                unix_hatch.close()
             infos = [r for r in caplog.records if r.levelno == logging.INFO]
     finally:
-        stream_hatch.close()
+        unix_hatch.close()
         shutil.rmtree(directory)
     names = {r.name for r in infos}
     assert names == {'postern.grpc', 'postern.unix'}, 'both hatches log lifecycle, or the README is wrong'
