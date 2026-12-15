@@ -10,6 +10,8 @@ Requires Linux + bubblewrap (skipped elsewhere); the git tests additionally need
 on the host, which the default profile binds read-only into the guest.
 """
 
+from __future__ import annotations
+
 import errno
 import os
 import pathlib

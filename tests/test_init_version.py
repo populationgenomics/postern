@@ -5,6 +5,8 @@ The host never executes the init: the version check reads the init's own
 The "inits" here are stand-in scripts that only answer with a version.
 """
 
+from __future__ import annotations
+
 import pathlib
 import stat
 
