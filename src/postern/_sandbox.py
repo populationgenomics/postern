@@ -936,8 +936,13 @@ def _cgroupfs_bound_with(source: str, mounts: collections.abc.Iterable[tuple[str
     Matched on mount points alone: one that is ``source``, is above it, or is
     beneath it. A mount hidden under a later one still matches, which refuses a
     bind that would have been harmless and never passes one that is not.
+
+    Args:
+        source: The bind's source, absolute and with its symlinks resolved, as the
+            mount table names paths.
+        mounts: The mount table, as :func:`_mount_table` returns it.
     """
-    path = pathlib.PurePosixPath(os.path.realpath(source))
+    path = pathlib.PurePosixPath(source)
     for point, fstype in mounts:
         if fstype in _CGROUP_FSTYPES and (
             path.is_relative_to(point) or pathlib.PurePosixPath(point).is_relative_to(path)
@@ -1246,14 +1251,19 @@ class Sandbox:
         kernel uid is root has over a root-owned hierarchy.
 
         Raises:
-            IsolationError: For such a bind, or if the mount table cannot be read.
+            IsolationError: For such a bind, or if the mount table cannot be read
+                or a bind's source cannot be resolved.
         """
         try:
             mounts = _mount_table(pathlib.Path(_MOUNTINFO).read_text(encoding='utf-8', errors='surrogateescape'))
         except (OSError, ValueError) as exc:
             raise IsolationError(f'cannot read {_MOUNTINFO} to check the writable binds: {exc}') from exc
         for source in (self._workspace, *(hatch.socket_path for hatch in self._hatches)):
-            point = _cgroupfs_bound_with(os.fspath(source), mounts)
+            try:
+                resolved = os.path.realpath(source)
+            except OSError as exc:
+                raise IsolationError(f'cannot resolve {os.fspath(source)!r} to check it as a writable bind') from exc
+            point = _cgroupfs_bound_with(resolved, mounts)
             if point is not None:
                 raise IsolationError(
                     f'{os.fspath(source)!r} would bind the cgroupfs at {point!r} into the guest writable; '

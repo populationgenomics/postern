@@ -118,6 +118,17 @@ def test_the_refusal_does_not_depend_on_the_cgroup_namespace():
 
 
 @needs_bwrap
+def test_a_bind_source_that_cannot_be_resolved_fails_the_launch(monkeypatch):
+    def unresolvable(path):
+        raise FileNotFoundError(path)
+
+    with Sandbox() as sandbox:
+        monkeypatch.setattr(_sandbox.os.path, 'realpath', unresolvable)
+        with pytest.raises(IsolationError, match='cannot resolve'):
+            sandbox.run(['true'])
+
+
+@needs_bwrap
 @pytest.mark.parametrize('content', [None, ''], ids=['absent', 'empty'])
 def test_an_unreadable_mount_table_fails_the_launch(monkeypatch, tmp_path, content):
     table = tmp_path / 'mountinfo'
@@ -125,4 +136,12 @@ def test_an_unreadable_mount_table_fails_the_launch(monkeypatch, tmp_path, conte
         table.write_text(content)
     monkeypatch.setattr(_sandbox, '_MOUNTINFO', str(table))
     with Sandbox() as sandbox, pytest.raises(IsolationError, match='cannot read'):
+        sandbox.run(['true'])
+
+
+@needs_bwrap
+def test_a_workspace_that_is_a_symlink_onto_a_cgroupfs_is_refused(tmp_path):
+    link = tmp_path / 'workspace'
+    link.symlink_to(_a_cgroupfs())
+    with Sandbox(SandboxProfile(workspace=link)) as sandbox, pytest.raises(IsolationError, match='cgroupfs'):
         sandbox.run(['true'])
