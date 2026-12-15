@@ -5,6 +5,7 @@ derivation is a pure function of the hatches, and binding a launch's sockets
 needs no launch. The bwrap end of the same wiring is covered by the e2e suites.
 """
 
+import collections
 import contextlib
 import errno
 import os
@@ -63,6 +64,18 @@ def test_single_hatch_is_normalized_to_a_list():
     hatch = _FakeLaunchHatch()
     with Sandbox(hatch=hatch) as sandbox:
         assert sandbox._hatches == [hatch]
+
+
+def test_any_sequence_of_hatches_is_taken():
+    one, two = _FakeLaunchHatch(), _FakeLaunchHatch('named')
+    with Sandbox(hatch=collections.deque([one, two])) as sandbox:
+        assert sandbox._hatches == [one, two]
+
+
+@pytest.mark.parametrize('text', ['grpc', b'grpc'])
+def test_a_string_is_refused_whole_and_not_as_a_sequence_of_hatches(text):
+    with pytest.raises(TypeError, match=f'a GrpcHatch, a UnixSocketHatch or a TcpSocketHatch, got {text!r}'):
+        Sandbox(hatch=text)
 
 
 @pytest.mark.parametrize('not_a_hatch', ['/run/x.sock', 8080, object()])

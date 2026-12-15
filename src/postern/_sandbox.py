@@ -1205,7 +1205,7 @@ class Sandbox:
         self._profile = profile or SandboxProfile()
         if hatch is None:
             given: collections.abc.Sequence[object] = []
-        elif isinstance(hatch, (list, tuple)):
+        elif isinstance(hatch, collections.abc.Sequence) and not isinstance(hatch, (str, bytes)):
             given = hatch
         else:
             given = [hatch]
