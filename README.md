@@ -127,9 +127,11 @@ What the child execs is the only difference between the entrypoints:
   startup.
 
 **Running from a source checkout?** An editable install (`pip install -e`,
-`uv sync`) carries neither the init nor the [launcher](#how-bwrap-is-started), and a
-launch without them raises `IsolationError`; there is no fallback. Build both into
-the package from the source it ships (a C compiler and static libc, e.g. Debian's
+`uv sync`) carries none of postern's three static binaries: the init, the
+[launcher](#how-bwrap-is-started) and the TCP port opener (`postern-listen`). A
+launch without the first two raises `IsolationError`, as does one with a TCP
+socket hatch without the third; there is no fallback. Build all three into the
+package from the source it ships (a C compiler and static libc, e.g. Debian's
 `gcc libc6-dev`):
 
 ```bash
@@ -139,7 +141,7 @@ python -m postern.build_init --in-place
 Each binary is stamped with the postern version it was built from, and `verify()`
 refuses a mismatch. The check reads the init's own `--version` from a run *inside*
 the sandbox: postern never executes the init on the host, which runs only its own
-launcher and bwrap. postern binds the init in at `/run/postern/init`. Like the
+launcher and port opener, and bwrap. postern binds the init in at `/run/postern/init`. Like the
 launcher, it is never configurable: what it takes in its argv is postern's own
 contract with it, and changes with postern.
 
@@ -277,7 +279,7 @@ that grants bwrap `userns`. Cloud Run gen2 does not have this restriction.
 
 The bare `Sandbox` has **no third-party dependencies and no cloud dependency** —
 it is a Linux primitive. The gRPC hatch pulls `grpcio` via the `grpc` extra; the
-Unix socket hatch (below) is stdlib-only.
+Unix and TCP socket hatches (below) are stdlib-only.
 
 ## gRPC hatch
 
@@ -718,14 +720,14 @@ instead.
 ## Install
 
 ```bash
-pip install postern              # the bare sandbox + the Unix socket hatch (no deps)
+pip install postern              # the bare sandbox + the socket hatches (no deps)
 pip install 'postern[grpc]'      # + the gRPC hatch
 ```
 
-The x86_64 and aarch64 Linux wheels carry the guest init and the bwrap launcher.
-Any other install builds from the sdist: on Linux that compiles both and needs a C
-compiler and static libc; elsewhere it installs without one, and no sandbox runs
-there anyway.
+The x86_64 and aarch64 Linux wheels carry the guest init, the bwrap launcher and
+the TCP port opener. Any other install builds from the sdist: on Linux that
+compiles all three and needs a C compiler and static libc; elsewhere it installs
+without one, and no sandbox runs there anyway.
 
 ## Public API
 

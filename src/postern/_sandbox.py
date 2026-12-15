@@ -1564,9 +1564,10 @@ class Sandbox:
         ``RLIMIT_AS`` across the exec, has its orphaned descendants reaped, and is
         not PID 1 itself. It needs no interpreter in the sandbox.
 
-        Every configured hatch is bound and served: the socket is a file at
-        ``$POSTERN_HATCH``/``$POSTERN_HATCH_<NAME>``, so ``argv`` reaches it with no
-        in-guest relay.
+        Every configured hatch is served for the launch. A gRPC or Unix socket
+        hatch is a socket file in the guest, at ``$POSTERN_HATCH`` or
+        ``$POSTERN_HATCH_<NAME>``, and a TCP socket hatch a port on the guest's
+        loopback, so ``argv`` reaches each with no in-guest relay.
 
         ``launch_token``, at most `handlers.MAX_TOKEN` bytes, is a name the caller
         chose for the launch. Each socket hatch's handler receives it with this
@@ -1614,10 +1615,11 @@ class Sandbox:
         The init's child execs ``profile.python`` on the shim to run ``code``, and
         the shim applies ``RLIMIT_AS`` once that interpreter is up.
 
-        Each configured hatch binds its own UDS in. The unnamed hatch
+        Each gRPC or Unix socket hatch binds its own socket in: the unnamed hatch
         exports its path as ``POSTERN_HATCH``, a named one as
-        ``POSTERN_HATCH_<NAME>``; the client library that dials it comes from the
-        guest's bound environment.
+        ``POSTERN_HATCH_<NAME>``. A TCP socket hatch is a port on the guest's
+        loopback. The client library that dials one comes from the guest's bound
+        environment.
         """
         return self.start_python(code, launch_token=launch_token).communicate(timeout, max_output=max_output)
 
