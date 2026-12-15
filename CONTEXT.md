@@ -95,12 +95,13 @@ gates the host opens.
 
 - **Handoff** — one launch's listener for one socket hatch (`Handoff`): the
   listening socket, the hatch's name or guest port, the **launch token**, and a
-  control connection that hangs up when the launch ends. The one a handler is
-  called with is postern's, closed when the launch's **Process** is closed,
-  which first stops accepting, shuts down open connections, reaps their
-  commands, and waits up to 5 seconds for the launch's threads. A **service**
-  (the process `to_service` hands a listener to, over its **control socket**)
-  takes its own from a `Receiver` and owns it.
+  control connection that hangs up when the launch ends. Whatever takes one
+  owns it and closes it: the handler it is called with, or a **service** (the
+  process `to_service` hands a listener to, over its **control socket**), which
+  takes its own from a `Receiver`. Closing the launch's **Process** hangs up
+  the control connection, and for a shipped handler stops accepting, shuts down
+  open connections, reaps their commands, and waits up to 5 seconds for the
+  launch's threads.
 
 - **Launch token** — up to 256 bytes the caller gives a launch
   (`launch_token=`): a name for the launch, not a credential. Every handler

@@ -165,15 +165,22 @@ class _Pending:
         handler: What the handoff is made to.
         name: A Unix socket hatch's name, else None.
         guest_port: A TCP socket hatch's port, else None.
-        listener: A Unix socket hatch's listener, bound before bwrap starts. A TCP
-            one's is opened in the guest's network namespace, which does not exist
-            until then.
+        listener: A Unix socket hatch's listener, bound before bwrap starts, until
+            its handoff takes it. A TCP one's is opened in the guest's network
+            namespace, which does not exist until then.
     """
 
     handler: collections.abc.Callable[[handlers.Handoff], None]
     name: str | None = None
     guest_port: int | None = None
     listener: socket.socket | None = None
+
+
+def _close_unhanded(handoffs: collections.abc.Iterable[_Pending]) -> None:
+    """Close each listener no handoff took, as for a launch that failed before its handlers were called."""
+    for each in handoffs:
+        if each.listener is not None:
+            each.listener.close()
 
 
 def validate_guest_name(name: str) -> str:
@@ -923,7 +930,10 @@ def _hand_off(
     try:
         for each in handoffs:
             # The handoff's from here, whatever its handler does.
-            listener = each.listener if each.listener is not None else opened.popleft()
+            if each.listener is not None:
+                listener, each.listener = each.listener, None
+            else:
+                listener = opened.popleft()
             resources.enter_context(
                 handlers.handing(each.handler, listener, token, name=each.name, guest_port=each.guest_port)
             )
@@ -1290,6 +1300,7 @@ class Sandbox:
         directory: str | None = None
         sockets: list[tuple[_BoundHatch, str]] = []
         handoffs: list[_Pending] = []
+        resources.callback(_close_unhanded, handoffs)
         for hatch in self._hatches:
             if isinstance(hatch, tcp.TcpSocketHatch):
                 handoffs.append(_Pending(hatch.handler, guest_port=hatch.guest_port))
@@ -1311,10 +1322,9 @@ class Sandbox:
             else:
                 handed = typing.cast('ListenerHatch', hatch)
                 listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                resources.callback(listener.close)  # for a launch that fails before the handoff takes it
+                handoffs.append(_Pending(handed.handler, name=handed.guest_name, listener=listener))
                 listener.bind(path)
                 listener.listen(handed.backlog)
-                handoffs.append(_Pending(handed.handler, name=handed.guest_name, listener=listener))
             os.chmod(path, 0o600)
             if drop_to is not None:
                 os.chown(path, drop_to, -1)

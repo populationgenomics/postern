@@ -404,6 +404,41 @@ def test_a_handler_that_raises_ends_the_handoff_and_logs_neither(serve, caplog):
     assert caplog.records == []
 
 
+def test_a_handoff_is_its_handlers_to_close_once_the_handler_has_returned(serve):
+    kept = []
+    served = serve(kept.append)
+    (handoff,) = kept
+    served.close()
+    assert handoff.listener.fileno() != -1, 'postern closes nothing under the handler that took it'
+    with handoff.connections() as connections:
+        assert list(connections) == [], 'the control connection hung up: the launch has ended'
+    assert handoff.listener.fileno() == -1
+
+
+def test_a_handler_with_a_thread_of_its_own_serves_until_the_launch_ends_and_closes_its_handoff(serve):
+    started = []
+
+    def serving(handoff):
+        with handoff.connections() as connections:
+            for connection in connections:
+                with connection:
+                    connection.sendall(connection.recv(16))
+
+    def handler(handoff):
+        thread = threading.Thread(target=serving, args=(handoff,))
+        thread.start()
+        started.append((thread, handoff))
+
+    served = serve(handler)
+    assert _exchange(served, b'x') == b'x'
+    ((thread, handoff),) = started
+    assert thread.is_alive()
+    served.close()
+    thread.join(_DEADLINE)
+    assert not thread.is_alive()
+    assert handoff.listener.fileno() == -1
+
+
 # -- names: the capability's identity in the guest -------------------------- #
 def test_guest_name_and_env_var_are_derived_from_the_name():
     hatch = UnixSocketHatch('repo', to_stdio(['cat']))

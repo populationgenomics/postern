@@ -35,10 +35,11 @@ seconds for the threads to finish, logging at WARNING any that have not. A
 closed launch therefore has nothing of its own left running, unless that
 warning says otherwise.
 
-Any other callable taking a `Handoff` is a handler too. One that keeps the
-handoff past its return must close it when the launch ends, which
-`Handoff.accept` and `Handoff.control` report; postern waits for nothing such a
-handler starts.
+Any other callable taking a `Handoff` is a handler too. The handoff is the
+handler's once it returns: it closes it, or gives it to what will, when the
+launch ends, which `Handoff.connections` and `Handoff.control` report. postern
+closes neither socket of a handoff a handler has taken, and waits for nothing
+such a handler starts. A handoff whose handler raises is closed by postern.
 
     import threading
 
@@ -165,9 +166,10 @@ class Handoff:
     """One launch's listener for one socket hatch, as its handler receives it.
 
     Use it or :meth:`connections` as a context manager, or call :meth:`close`: it
-    holds the listener and the launch's control connection. postern closes the
-    one it gives a handler when the launch ends; a service owns the one its
-    `Receiver` returns.
+    holds the listener and the launch's control connection. Whatever takes one
+    owns it and closes it: the handler postern calls with it, as the service a
+    `Receiver` returns one to. postern hangs up the control connection when the
+    launch ends, and closes nothing under its owner.
 
     Attributes:
         name: A Unix socket hatch's name. None for a TCP socket hatch.
@@ -533,19 +535,19 @@ def handing(
     name: str | None = None,
     guest_port: int | None = None,
 ) -> Generator[None, None, None]:
-    """Give ``handler`` one launch's ``listener`` for the block, and end the handoff when the block is left.
+    """Give ``handler`` one launch's ``listener``, and end the launch for it when the block is left.
 
     How `postern.Sandbox` calls a handler, and how a test can call one with a
-    listener of its own. ``listener`` is closed with the handoff.
+    listener of its own.
 
-    Leaving the block closes the control connection the `Handoff` watches, then
+    Leaving the block hangs up the control connection the `Handoff` watches, then
     ends what a shipped handler started for the launch, which waits a bounded
-    time for it, then closes the handoff.
+    time for it. The handoff is the handler's to close, and each shipped one does.
 
     Args:
-        handler: Called with the launch's `Handoff` before the block is entered.
-            An exception from it passes through unchanged, once the handoff is
-            ended.
+        handler: Called with the launch's `Handoff` before the block is entered,
+            and its owner once it returns. An exception from it passes through
+            unchanged, once the handoff is closed.
         listener: A listening socket, which the handoff takes.
         token: The launch token, at most `MAX_TOKEN` bytes.
         name: The Unix socket hatch ``listener`` is for.
@@ -556,27 +558,29 @@ def handing(
         ValueError: If ``token`` is longer than `MAX_TOKEN`, or other than one of
             ``name`` and ``guest_port`` is given.
     """
-    with contextlib.ExitStack() as owned:
-        owned.enter_context(listener)
+    with contextlib.ExitStack() as unhanded:
+        unhanded.enter_context(listener)
         ours, theirs = socket.socketpair()
-        owned.enter_context(theirs)
-        owned.enter_context(ours)
+        unhanded.enter_context(theirs)
+        unhanded.enter_context(ours)
         listener.setblocking(False)
         handoff = Handoff(listener, theirs, token, name=name, guest_port=guest_port)
-        served = False
+        unhanded.pop_all()  # the handoff holds the listener and its end of the control connection
+    taken = False
+    try:
+        handler(handoff)
+        taken = True
+        log.info('%s serving', _described(handoff))
+        yield
+    finally:
+        ours.close()  # the control connection hangs up, which says the launch has ended
         try:
-            handler(handoff)
-            served = True
-            log.info('%s serving', _described(handoff))
-            yield
+            handoff._endings.close()  # noqa: SLF001 — this module's own
         finally:
-            ours.close()  # the control connection hangs up, which says the launch has ended
-            try:
-                handoff._endings.close()  # noqa: SLF001 — this module's own
-            finally:
+            if not taken:
                 handoff.close()
-            if served:
-                log.info('%s stopped', _described(handoff))
+        if taken:
+            log.info('%s stopped', _described(handoff))
 
 
 def to_service(path: str | os.PathLike[str], *, timeout: float = _SERVICE_TIMEOUT_S) -> Callable[[Handoff], None]:

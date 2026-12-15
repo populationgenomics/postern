@@ -374,9 +374,10 @@ sandbox.run(argv, launch_token=b'session-4/call-17')
 Any handler serves either kind of hatch. `to_stdio_of(choose)` is `to_stdio`
 with the command chosen per connection: `choose(stream)` returns a
 `Process(argv)` or `None` to refuse, and may read a bounded preamble first. Any
-other callable taking a `Handoff` is a handler too; one that keeps the handoff
-past its return closes it when the launch ends, and postern waits for nothing
-it starts.
+other callable taking a `Handoff` is a handler too. The handoff is the
+handler's once it returns: it closes it when the launch ends, or gives it to
+what will, and postern waits for nothing such a handler starts. A handoff whose
+handler raises is closed by postern.
 
 **Threads.** Nothing is shared between two launches: no listener, no thread, no
 lock.
@@ -396,15 +397,18 @@ lock.
   starts every child with `posix_spawn`.
 
 **Closing.** Closing a launch's `Process` (which `run()` does) stops the guest
-first, so every open connection reads end-of-stream. postern then ends each
-handoff: it stops accepting, shuts down the connections still open, reaps the
+first, so every open connection reads end-of-stream. postern then hangs up each
+handoff's control connection, which is how a handler of your own or a service
+learns the launch has ended, and ends what `to_stdio`, `to_stdio_of` and
+`on_thread` started: each stops accepting, shuts down the connections still open, reaps the
 commands behind them (`SIGTERM`, then `SIGKILL` after `grace` seconds), and waits
 up to 5 seconds for the launch's threads to finish. A thread that outlives the
 wait is logged at `WARNING` and left to finish. So a closed launch has nothing of
 its own still running unless that warning says so, and a controller that has
 closed its launches has no postern thread left serving one. `handle` need not
 watch for the launch ending; a `handle` that closes its own launch is not waited
-for by itself. A service learns the launch has ended from its `Handoff`.
+for by itself. postern closes no handoff a handler took: those three close
+theirs, and `to_service` closes its own once the service has the listener.
 
 A `handle` or `choose` runs on guest input. An exception from one drops that
 connection, with the guest reading end-of-stream, and is logged at `WARNING`
