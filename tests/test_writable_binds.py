@@ -61,6 +61,11 @@ def test_mount_table_rejects_a_line_it_cannot_read(line):
         _mount_table(_MOUNTINFO + line + '\n')
 
 
+def test_mount_table_rejects_an_empty_text():
+    with pytest.raises(ValueError, match='mount table is empty'):
+        _mount_table('')
+
+
 @pytest.mark.parametrize('separator', ['\r', '\v', '\f', '\x1c', '\x85', '\u2028'])
 def test_mount_table_keeps_a_point_whole_across_what_only_python_calls_a_line_end(separator):
     point = f'/mnt/a{separator}b'
@@ -113,7 +118,11 @@ def test_the_refusal_does_not_depend_on_the_cgroup_namespace():
 
 
 @needs_bwrap
-def test_an_unreadable_mount_table_fails_the_launch(monkeypatch, tmp_path):
-    monkeypatch.setattr(_sandbox, '_MOUNTINFO', str(tmp_path / 'absent'))
-    with pytest.raises(IsolationError, match='cannot read'):
-        Sandbox().run(['true'])
+@pytest.mark.parametrize('content', [None, ''], ids=['absent', 'empty'])
+def test_an_unreadable_mount_table_fails_the_launch(monkeypatch, tmp_path, content):
+    table = tmp_path / 'mountinfo'
+    if content is not None:
+        table.write_text(content)
+    monkeypatch.setattr(_sandbox, '_MOUNTINFO', str(table))
+    with Sandbox() as sandbox, pytest.raises(IsolationError, match='cannot read'):
+        sandbox.run(['true'])

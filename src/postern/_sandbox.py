@@ -910,8 +910,12 @@ def _mount_table(mountinfo: str) -> list[tuple[str, str]]:
     """Each mount in the text of a ``/proc/<pid>/mountinfo``, as ``(mount point, filesystem type)``.
 
     Raises:
-        ValueError: On a line that is not a mountinfo entry.
+        ValueError: On a line that is not a mountinfo entry, or on a text with no
+            entry: a process that can read the file has at least its ``/proc``
+            mounted, so an empty one is not the mount table.
     """
+    if not mountinfo:
+        raise ValueError('the mount table is empty')
     mounts: list[tuple[str, str]] = []
     # Not splitlines(): the kernel ends an entry with \n alone, and leaves \r, \v, \f and U+2028 in a path as they are.
     for line in mountinfo.removesuffix('\n').split('\n'):
