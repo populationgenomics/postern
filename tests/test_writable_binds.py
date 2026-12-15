@@ -61,6 +61,12 @@ def test_mount_table_rejects_a_line_it_cannot_read(line):
         _mount_table(_MOUNTINFO + line + '\n')
 
 
+@pytest.mark.parametrize('separator', ['\r', '\v', '\f', '\x1c', '\x85', '\u2028'])
+def test_mount_table_keeps_a_point_whole_across_what_only_python_calls_a_line_end(separator):
+    point = f'/mnt/a{separator}b'
+    assert _mount_table(f'40 28 0:35 / {point} rw - tmpfs tmpfs rw\n') == [(point, 'tmpfs')]
+
+
 @pytest.mark.parametrize(
     ('source', 'carried'),
     [

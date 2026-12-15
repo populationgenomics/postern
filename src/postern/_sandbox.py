@@ -913,7 +913,8 @@ def _mount_table(mountinfo: str) -> list[tuple[str, str]]:
         ValueError: On a line that is not a mountinfo entry.
     """
     mounts: list[tuple[str, str]] = []
-    for line in mountinfo.splitlines():
+    # Not splitlines(): the kernel ends an entry with \n alone, and leaves \r, \v, \f and U+2028 in a path as they are.
+    for line in mountinfo.removesuffix('\n').split('\n'):
         fields = line.split(' ')
         try:
             # The type follows the lone '-' that ends the variable-length optional fields.
