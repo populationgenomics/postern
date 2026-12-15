@@ -132,7 +132,7 @@ def git_url(
     """
     _sandbox.validate_guest_name(name)
     interpreter = python or (profile.python if profile is not None else 'python3')
-    return f'ext::{interpreter} {_sandbox.GUEST_CONNECT} {guest_socket_path(name)}'
+    return f'ext::{interpreter} {_sandbox.GUEST_CONNECT} {_sandbox.guest_socket_path(name)}'
 
 
 # Re-exported for callers that build guest command lines by hand.

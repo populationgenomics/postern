@@ -131,7 +131,7 @@ from collections.abc import Callable, Generator, Iterator, Sequence
 
 from postern import _log, _process, _stdio, _threads
 
-# Bound as names, not reached through _stdio: __all__ below re-exports these two.
+# Bound as names for __all__ below to re-export; this module's own uses go through _stdio.
 from postern._stdio import Process, Stream
 
 log = logging.getLogger(__name__)
@@ -838,7 +838,7 @@ def on_thread(
 
 
 def to_stdio_of(
-    choose: Callable[[Stream], Process | None],
+    choose: Callable[[_stdio.Stream], _stdio.Process | None],
     *,
     max_conns: int = _DEFAULT_MAX_CONNS,
     grace: float = _stdio.DEFAULT_GRACE,
@@ -967,8 +967,8 @@ def to_stdio(
     if not command:
         raise ValueError('to_stdio(argv) requires a command')
 
-    def choose(_stream: Stream) -> Process:
-        return Process(command, cwd=cwd, env=env, stderr=stderr)
+    def choose(_stream: _stdio.Stream) -> _stdio.Process:
+        return _stdio.Process(command, cwd=cwd, env=env, stderr=stderr)
 
     return to_stdio_of(choose, max_conns=max_conns, grace=grace)
 
