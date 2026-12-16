@@ -20,6 +20,7 @@ import shutil
 import subprocess
 import threading
 import time
+from concurrent import futures
 
 import pytest
 
@@ -222,6 +223,29 @@ def test_a_handler_in_the_controller_serves_each_launch_its_own_socket_with_its_
         'STREAM one heard ping from the guest',
         'STREAM two heard ping from the guest',
     ]
+    assert _launch_threads() == [], 'a closed launch leaves none of its threads running'
+
+
+def test_launches_started_from_several_threads_at_once_are_each_served_their_own_socket():
+    def handle(connection, launch_token):
+        received = b''
+        while chunk := connection.recv(65536):
+            received += chunk
+        connection.sendall(launch_token + b' heard ' + received)
+
+    tokens = [b'launch-%d' % number for number in range(4)]
+    together = threading.Barrier(len(tokens))
+
+    def launch(token):
+        together.wait(timeout=30)
+        result = sandbox.run_python(_GUEST, launch_token=token)
+        assert result.ok, result.stderr
+        return result.stdout.strip()
+
+    hatch = UnixSocketHatch('echo', on_thread(handle))
+    with Sandbox(SandboxProfile(), hatch=hatch) as sandbox, futures.ThreadPoolExecutor(len(tokens)) as pool:
+        answers = list(pool.map(launch, tokens))
+    assert answers == [f'STREAM {token.decode()} heard ping from the guest' for token in tokens]
     assert _launch_threads() == [], 'a closed launch leaves none of its threads running'
 
 

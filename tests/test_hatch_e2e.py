@@ -11,6 +11,9 @@ generated stubs needed. Like ``test_grpc_hatch``, it uses a raw-bytes generic
 handler instead of protoc output so it runs anywhere grpcio is installed.
 """
 
+import threading
+from concurrent import futures
+
 import grpc
 import pytest
 
@@ -121,3 +124,20 @@ def test_two_launches_at_once_are_each_served_their_own():
     assert first.ok, first.stderr
     assert second.ok, second.stderr
     assert (first.stdout.strip(), second.stdout.strip()) == ('launch-1', 'launch-2')
+
+
+def test_launches_started_from_several_threads_at_once_are_each_served_their_own():
+    hatch = GrpcHatch(allowlist={_ALLOWED})
+    hatch.add_servicer_factory(_register, lambda launch_token: lambda _request, _context: launch_token)
+    tokens = [b'launch-%d' % number for number in range(4)]
+    together = threading.Barrier(len(tokens))
+
+    def launch(token):
+        together.wait(timeout=30)
+        result = sandbox.run_python(_ASK, launch_token=token)
+        assert result.ok, result.stderr
+        return result.stdout.strip()
+
+    with Sandbox(SandboxProfile(), hatch=hatch) as sandbox, futures.ThreadPoolExecutor(len(tokens)) as pool:
+        answers = list(pool.map(launch, tokens))
+    assert answers == [token.decode() for token in tokens]
