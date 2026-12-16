@@ -5,7 +5,9 @@ from __future__ import annotations
 import array
 import asyncio
 import contextlib
+import logging
 import pathlib
+import signal
 import socket
 import stat
 import subprocess
@@ -17,7 +19,7 @@ from collections.abc import Awaitable, Callable, Generator
 import pytest
 
 from postern import Sandbox, SandboxProfile, handlers
-from postern.handlers import Handoff, HandoffError, Receiver, handing, to_service
+from postern.handlers import Handoff, HandoffError, Receiver, handing, on_thread, to_service
 from postern.tcp import TcpSocketHatch
 
 pytestmark = pytest.mark.skipif(sys.platform != 'linux', reason='control sockets are Linux AF_UNIX SOCK_SEQPACKET')
@@ -512,3 +514,210 @@ def test_a_handoff_refuses_a_bad_token(token: object, error: type[Exception]):
 def test_a_handoff_is_for_one_hatch(hatch: dict[str, str | int]):
     with socket.socket() as listener, socket.socket() as control, pytest.raises(ValueError, match='give one of them'):
         Handoff(listener, control, **hatch)  # pyright: ignore[reportArgumentType]
+
+
+@contextlib.contextmanager
+def _serving(receiver: Receiver, handler: Callable[[Handoff], None]) -> Generator[threading.Thread, None, None]:
+    """``receiver.serve(handler)`` on a thread; leaving the block closes the receiver, which the thread must end on."""
+    thread = threading.Thread(target=receiver.serve, args=(handler,))
+    thread.start()
+    try:
+        yield thread
+    finally:
+        receiver.close()
+        thread.join(30)
+    assert not thread.is_alive(), 'serve() did not return once its receiver was closed'
+
+
+def _launch_threads() -> list[str]:
+    """The names of the live threads serving a launch of `_launch`'s hatch, TCP port 8080."""
+    return [thread.name for thread in threading.enumerate() if thread.name.startswith('postern-8080-')]
+
+
+def _soon(holds: Callable[[], bool], seconds: float = 10.0) -> bool:
+    deadline = time.monotonic() + seconds
+    while not holds() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return holds()
+
+
+def _answer_with_token(connection: socket.socket, launch_token: bytes) -> None:
+    connection.sendall(launch_token + b':' + connection.recv(16))
+
+
+def _ask(port: int, question: bytes) -> bytes:
+    with socket.create_connection(('127.0.0.1', port), timeout=5) as client:
+        client.sendall(question)
+        return client.recv(64)
+
+
+def test_a_served_receiver_serves_each_launch_through_the_handler_and_ends_it_with_the_launch(tmp_path: pathlib.Path):
+    with Receiver(tmp_path / 'h.sock') as receiver, _serving(receiver, on_thread(_answer_with_token)):
+        for token in (b'one', b'two'):
+            listener = socket.create_server(('127.0.0.1', 0))
+            port = listener.getsockname()[1]
+            with _launch(receiver, listener, token):
+                assert _ask(port, b'hi') == token + b':hi'
+                assert _launch_threads(), 'the launch has no threads to be left behind'
+            assert _soon(lambda: not _launch_threads()), 'the launch ended and what served it did not'
+            with pytest.raises(ConnectionRefusedError):
+                socket.create_connection(('127.0.0.1', port), timeout=5)
+
+
+def test_a_served_receiver_serves_launches_at_once_each_with_its_own_token(tmp_path: pathlib.Path):
+    with contextlib.ExitStack() as launches, Receiver(tmp_path / 'h.sock') as receiver:
+        launches.enter_context(_serving(receiver, on_thread(_answer_with_token)))
+        ports = {}
+        for token in (b'one', b'two', b'three'):
+            listener = socket.create_server(('127.0.0.1', 0))
+            ports[token] = listener.getsockname()[1]
+            launches.enter_context(_launch(receiver, listener, token))
+        assert {token: _ask(port, b'hi') for token, port in ports.items()} == {token: token + b':hi' for token in ports}
+
+
+def test_closing_a_served_receiver_ends_the_launches_it_was_serving(tmp_path: pathlib.Path):
+    held = threading.Event()
+
+    def hold(connection: socket.socket, _launch_token: bytes) -> None:
+        held.set()
+        connection.recv(1)  # until ending the launch shuts the connection down
+
+    with Receiver(tmp_path / 'h.sock') as receiver:
+        listener = socket.create_server(('127.0.0.1', 0))
+        port = listener.getsockname()[1]
+        with (
+            _serving(receiver, on_thread(hold)) as serving,
+            _launch(receiver, listener),  # still going when the receiver is closed
+            socket.create_connection(('127.0.0.1', port), timeout=5) as client,
+        ):
+            assert held.wait(5), 'the connection was never served'
+            receiver.close()
+            serving.join(10)
+            assert not serving.is_alive(), 'serve() did not return once its receiver was closed'
+            assert _launch_threads() == [], 'serve() returned with a launch still being served'
+            assert client.recv(1) == b''
+
+
+def test_closing_a_served_receiver_ends_its_launches_though_a_forked_child_holds_the_descriptors(
+    tmp_path: pathlib.Path,
+):
+    src = str(pathlib.Path(__file__).resolve().parent.parent / 'src')
+    script = (
+        f'import sys; sys.path.insert(0, {src!r})\n'
+        'import os, socket, threading\n'
+        'from postern.handlers import Receiver, handing, on_thread, to_service\n'
+        'held = threading.Event()\n'
+        'def hold(connection, launch_token):\n'
+        '    held.set()\n'
+        '    connection.recv(1)\n'
+        f'receiver = Receiver({str(tmp_path / "h.sock")!r})\n'
+        'serving = threading.Thread(target=receiver.serve, args=(on_thread(hold),), daemon=True)\n'
+        'serving.start()\n'
+        'listener = socket.create_server(("127.0.0.1", 0))\n'
+        'port = listener.getsockname()[1]\n'
+        'launch = handing(to_service(receiver.path, timeout=5), listener, guest_port=8080)\n'
+        'launch.__enter__()\n'
+        'client = socket.create_connection(("127.0.0.1", port), timeout=5)\n'
+        'assert held.wait(5)\n'
+        'waiting, done = os.pipe()\n'
+        'child = os.fork()\n'
+        'if child == 0:\n'
+        '    os.close(done)\n'
+        '    os.read(waiting, 1)  # holds what it inherited until the service has stopped\n'
+        '    os._exit(0)\n'
+        'os.close(waiting)\n'
+        'receiver.close()\n'
+        'serving.join(10)\n'
+        'print(not serving.is_alive())\n'
+        'sys.stdout.flush()\n'
+        'os.close(done)\n'
+        'os.waitpid(child, 0)\n'
+        'os._exit(0)\n'
+    )
+    out = subprocess.run(
+        [sys.executable, '-W', 'ignore::DeprecationWarning', '-c', script],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == 'True', 'serve() did not return once its receiver was closed'
+
+
+def test_an_exception_a_signal_handler_raises_in_serve_ends_the_launches_and_passes_through(tmp_path: pathlib.Path):
+    def stop(_signum: int, _frame: object) -> None:
+        raise SystemExit(0)
+
+    held = threading.Event()
+
+    def hold(connection: socket.socket, _launch_token: bytes) -> None:
+        held.set()
+        connection.recv(1)  # until ending the launch shuts the connection down
+
+    previous = signal.signal(signal.SIGALRM, stop)
+    try:
+        with Receiver(tmp_path / 'h.sock') as receiver:
+            listener = socket.create_server(('127.0.0.1', 0))
+            port = listener.getsockname()[1]
+            with _launch(receiver, listener), socket.create_connection(('127.0.0.1', port), timeout=5) as client:
+                signal.setitimer(signal.ITIMER_REAL, 1.0)
+                with pytest.raises(SystemExit):
+                    receiver.serve(on_thread(hold))
+                assert held.is_set(), 'the signal came before the connection was served'
+                assert _launch_threads() == [], 'serve() was left with a launch still being served'
+                assert client.recv(1) == b''
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def test_a_served_receiver_passes_over_a_launch_whose_handler_raised(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+):
+    def handler(handoff: Handoff) -> None:
+        if handoff.token == b'bad':
+            raise RuntimeError('no session for this launch')
+        on_thread(_answer_with_token)(handoff)
+
+    with (
+        caplog.at_level(logging.WARNING, logger='postern.handlers'),
+        Receiver(tmp_path / 'h.sock') as receiver,
+        _serving(receiver, handler),
+    ):
+        refused = socket.create_server(('127.0.0.1', 0))
+        port = refused.getsockname()[1]
+        with _launch(receiver, refused, b'bad'):
+            reported = 'TCP socket hatch 8080: failed to serve the launch'
+            assert _soon(lambda: reported in caplog.text)
+            assert 'no session for this launch' in caplog.text
+            assert _soon(lambda: not _launch_threads())
+            with pytest.raises(ConnectionRefusedError):
+                socket.create_connection(('127.0.0.1', port), timeout=5)
+        served = socket.create_server(('127.0.0.1', 0))
+        port = served.getsockname()[1]
+        with _launch(receiver, served, b'good'):
+            assert _ask(port, b'hi') == b'good:hi'
+
+
+def test_a_served_receiver_passes_over_a_control_connection_that_carried_no_handoff(
+    tmp_path: pathlib.Path, caplog: pytest.LogCaptureFixture
+):
+    with (
+        caplog.at_level(logging.WARNING, logger='postern.handlers'),
+        Receiver(tmp_path / 'h.sock') as receiver,
+        _serving(receiver, on_thread(_answer_with_token)),
+    ):
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as control:
+            control.connect(receiver.path)
+            control.sendmsg([b'not a handoff'])
+            listener = socket.create_server(('127.0.0.1', 0))
+            port = listener.getsockname()[1]
+            with _launch(receiver, listener, b'next'):
+                assert _ask(port, b'hi') == b'next:hi'
+        assert 'malformed handoff' in caplog.text
+
+
+def test_serve_takes_only_a_callable(tmp_path: pathlib.Path):
+    with Receiver(tmp_path / 'h.sock') as receiver, pytest.raises(TypeError, match=r'Receiver\.serve\(handler\)'):
+        receiver.serve('/x.sock')  # pyright: ignore[reportArgumentType]

@@ -22,10 +22,10 @@ The handlers shipped here cover where a connection can be served:
 * `to_stdio` starts a command for each connection, with the connection as the
   command's stdin and stdout. `to_stdio_of` does the same with a command chosen
   per connection.
-* `on_thread` calls a function of yours for each connection, on a thread in the
-  controller.
+* `on_thread` calls a function of yours for each connection, on a thread.
 
-The last three serve in the controller. postern accepts the connections on a
+The last three serve in the process that calls them: the controller, when a
+hatch names one, or a service that gives one to `Receiver.serve`. postern accepts the connections on a
 thread it starts for the launch and serves each on a thread of its own, at most
 ``max_conns`` at once per launch and hatch: nothing is shared between two
 launches. When the launch's `postern.Process` is closed, the guest is stopped
@@ -41,13 +41,30 @@ launch ends, which `Handoff.accept_connections` and `Handoff.control` report. po
 closes neither socket of a handoff a handler has taken, and waits for nothing
 such a handler starts. A handoff whose handler raises is closed by postern.
 
-    import threading
-
     from postern import Sandbox
-    from postern.handlers import HandoffError, Receiver, to_service
+    from postern.handlers import Receiver, on_thread, to_service
     from postern.tcp import TcpSocketHatch
 
     # The service, in a process of its own:
+    def handle(connection, launch_token):
+        ...                                       # an ordinary TCP connection, closed on return
+
+    with Receiver('/run/files/control.sock') as receiver:
+        receiver.serve(on_thread(handle))         # until the receiver is closed
+
+    # The controller:
+    sandbox = Sandbox(profile, hatch=TcpSocketHatch(8080, to_service('/run/files/control.sock')))
+    sandbox.run(['curl', 'http://127.0.0.1:8080/x'], launch_token=b'launch-17')
+
+`Receiver.serve` calls the handler for each launch and ends what it started when
+the launch does, as `postern.Sandbox` does in the controller. A service with an
+accept loop of its own takes each handoff with `Receiver.receive`, and then owns
+it:
+
+    import threading
+
+    from postern.handlers import HandoffError, Receiver
+
     with Receiver('/run/files/control.sock') as receiver:
         while True:
             try:
@@ -65,11 +82,7 @@ such a handler starts. A handoff whose handler raises is closed by postern.
                     except OSError:
                         pass                                     # the guest reset it: not the hatch's end
 
-    # The controller:
-    sandbox = Sandbox(profile, hatch=TcpSocketHatch(8080, to_service('/run/files/control.sock')))
-    sandbox.run(['curl', 'http://127.0.0.1:8080/x'], launch_token=b'launch-17')   # handoff.token
-
-A service learns a launch has ended when postern closes that launch's control
+Such a service learns a launch has ended when postern closes that launch's control
 connection, which it does when the launch's `postern.Process` is closed, not
 when the guest exits. A guest's namespace going away does not close a socket in
 it, so without that signal a service would hold every launch's listener for
@@ -334,6 +347,9 @@ class Receiver:
     controller, so widen it only for a controller at another uid. The directory it lies in
     decides who may reach it as well. Use it as a context manager, or call
     :meth:`close`, which also removes the socket file.
+
+    :meth:`serve` gives each launch's handoff to a handler and ends the launch
+    for it. :meth:`receive` returns one to a service that serves it itself.
     """
 
     def __init__(self, path: str | os.PathLike[str], *, mode: int = 0o600) -> None:
@@ -420,6 +436,64 @@ class Receiver:
                 time.sleep(_ACCEPT_RETRY_S)
                 continue
             return control
+
+    def serve(self, handler: Callable[[Handoff], None]) -> None:
+        """Give each launch's handoff to ``handler`` until the receiver is closed, and end each launch for it.
+
+        What `postern.Sandbox` does with a hatch's handler in the controller, done
+        in a service. Each launch gets a thread, on which ``handler`` is called
+        with the launch's `Handoff` under the rules a hatch's handler is called
+        under. What it started is ended when the launch ends, or when the receiver
+        is closed, as closing the launch's `postern.Process` ends it in a
+        controller. So `on_thread`, `to_stdio` and `to_stdio_of` serve here as they
+        do there: at most ``max_conns`` connections at once per launch, each closed
+        when it is done with, their commands reaped and their threads waited for.
+
+        A control connection that carried no handoff is logged at WARNING and
+        passed over. So is a launch whose ``handler`` raised: its listener is
+        closed, and the guest's connections to it are refused.
+
+        Blocks until another thread closes the receiver, and then until every
+        launch it was serving has been ended. An exception raised in the calling
+        thread, a ``KeyboardInterrupt`` or what a signal handler raises, ends them
+        too and passes through. A signal handler must not call :meth:`close`
+        itself: it runs in the thread that may hold the receiver's lock.
+
+        Args:
+            handler: Called once per launch, on that launch's thread.
+
+        Raises:
+            TypeError: If ``handler`` is not callable.
+            OSError: If the receiver cannot accept. Its being closed is not an
+                error: this returns.
+        """
+        if not callable(handler):
+            raise TypeError(f'Receiver.serve(handler) takes a callable taking a Handoff, got {handler!r}')
+        launches: list[threading.Thread] = []
+        ours, theirs = socket.socketpair()
+        with theirs:
+            try:
+                while (received := self._receive_one()) is not None:
+                    launches = [thread for thread in launches if thread.is_alive()]
+                    thread = _start_launch(handler, received, theirs)
+                    if thread is not None:
+                        launches.append(thread)
+            finally:
+                _hang_up(ours)  # on every launch's thread, which ends its launch
+                for thread in launches:
+                    thread.join()
+
+    def _receive_one(self) -> Handoff | None:
+        """The next launch's handoff, past any control connection that carried none; None once closed."""
+        while True:
+            try:
+                return self.receive()
+            except HandoffError as exc:
+                log.warning('control socket %s: %s', self.path, exc)
+            except OSError:
+                if self._closing:
+                    return None
+                raise
 
     def close(self) -> None:
         """Stop listening and remove the socket file, ending any :meth:`receive` waiting here. Idempotent."""
@@ -612,6 +686,42 @@ def handing(
             log.info('%s stopped', _described(handoff))
 
 
+def _start_launch(
+    handler: Callable[[Handoff], None], received: Handoff, ending: socket.socket
+) -> threading.Thread | None:
+    """Start the thread that serves one launch in a service; None, with ``received`` closed, if it cannot be started."""
+    wake = ending.dup()  # the thread's own, so no descriptor is closed under a poll in another thread
+    thread = threading.Thread(
+        target=_serve_launch, args=(handler, received, wake), name=f'postern-{_hatch(received)}-launch', daemon=True
+    )
+    try:
+        thread.start()
+    except RuntimeError as exc:
+        wake.close()
+        received.close()
+        log.warning('%s: cannot start a thread to serve the launch: %s', _described(received), exc)
+        return None
+    return thread
+
+
+def _serve_launch(handler: Callable[[Handoff], None], received: Handoff, wake: socket.socket) -> None:
+    """Serve one launch in a service: `handing` for as long as the launch's control connection and ``wake`` stay up."""
+    control = received.control
+    with wake, control:
+        try:
+            with handing(
+                handler, received.listener, received.token, name=received.name, guest_port=received.guest_port
+            ):
+                poller = select.poll()
+                poller.register(control, select.POLLIN)
+                poller.register(wake, select.POLLIN)
+                poller.poll()
+                if _more_queued(control):
+                    log.warning('%s: unexpected message on the control connection', _described(received))
+        except Exception:  # noqa: BLE001 — one launch's failure, reported; the service serves the others
+            log.warning('%s: failed to serve the launch', _described(received), exc_info=True)
+
+
 def to_service(path: str | os.PathLike[str], *, timeout: float = _SERVICE_TIMEOUT_S) -> Callable[[Handoff], None]:
     """A handler that hands each launch's listener to the service whose control socket is ``path``.
 
@@ -794,7 +904,7 @@ class _Connections:
 def on_thread(
     handle: Callable[[socket.socket, bytes], None], *, max_conns: int = _DEFAULT_MAX_CONNS
 ) -> Callable[[Handoff], None]:
-    """A handler that serves each of the guest's connections by calling ``handle`` on a thread in the controller.
+    """A handler that serves each of the guest's connections by calling ``handle`` on a thread.
 
         handle(connection, launch_token) -> None
 

@@ -134,6 +134,24 @@ def test_a_port_is_served_in_the_controller_by_a_function_and_by_a_command():
     assert result.stdout.splitlines() == ['launch-3:hello 8080', 'hello 9000']
 
 
+def test_a_port_is_served_in_a_service_by_the_handlers_that_serve_one_in_the_controller(tmp_path: pathlib.Path):
+    handler = on_thread(_answer_with_token)
+    with Receiver(tmp_path / 'service.sock') as receiver:
+        serving = threading.Thread(target=receiver.serve, args=(handler,))
+        serving.start()
+        try:
+            with Sandbox(SandboxProfile(), hatch=TcpSocketHatch(8080, to_service(receiver.path))) as sandbox:
+                results = [
+                    sandbox.run(_client(8080), timeout=30, launch_token=token) for token in (b'launch-1', b'launch-2')
+                ]
+        finally:
+            receiver.close()
+            serving.join(30)
+    assert not serving.is_alive(), 'serve() did not return once its receiver was closed'
+    assert [result.stderr for result in results if not result.ok] == []
+    assert [result.stdout.strip() for result in results] == ['launch-1:hello 8080', 'launch-2:hello 8080']
+
+
 _BOTH_KINDS = """
 import os, socket
 for conn in (socket.socket(socket.AF_UNIX), socket.socket()):

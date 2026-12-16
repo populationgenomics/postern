@@ -374,7 +374,7 @@ ships the handlers for the three places a connection can be served:
 |---|---|---|
 | `to_service(path)` | in another process, which takes the listener over its control socket at `path` | a file server or proxy that already runs, perhaps at another uid |
 | `to_stdio(argv)` | in a command started for it, with the connection as the command's stdin and stdout | `git upload-pack`; anything that speaks on stdio |
-| `on_thread(handle)` | by calling `handle(connection, launch_token)` on a thread in the controller | policy written in Python |
+| `on_thread(handle)` | by calling `handle(connection, launch_token)` on a thread in the controller, or in a service that gives it to `Receiver.serve` | policy written in Python |
 
 ```python
 from postern import Sandbox, SandboxProfile
@@ -460,11 +460,43 @@ host process the caller runs:
 
 ```python
 from postern import Sandbox, SandboxProfile
-from postern.handlers import HandoffError, Receiver, to_service
+from postern.handlers import Receiver, on_thread, to_service
 from postern.tcp import TcpSocketHatch
 
 # The service, in a process of its own:
+def handle(connection, launch_token):
+    ...                                                  # an ordinary TCP connection, closed on return
+
 with Receiver('/run/files/control.sock') as receiver:   # mode 0600
+    receiver.serve(on_thread(handle))                    # until the receiver is closed
+
+# The controller:
+sandbox = Sandbox(SandboxProfile(), hatch=TcpSocketHatch(8080, to_service('/run/files/control.sock')))
+sandbox.run(['curl', 'http://127.0.0.1:8080/x'])
+```
+
+`Receiver.serve(handler)` is the service's side of a launch. It calls `handler`
+for each launch's handoff, on a thread of that launch's, and ends what the
+handler started when the launch ends or the receiver is closed, as closing the
+launch's `Process` does in the controller. So `on_thread`, `to_stdio` and
+`to_stdio_of` serve in a service as they do in the controller, with the same
+cap, the same closing of each connection and the same bounded waits. It returns
+once another thread has closed the receiver and every launch it was serving has
+been ended; an exception raised in the calling thread (a `KeyboardInterrupt`, or
+what a signal handler raises) ends them too and passes through. A signal handler
+must not call `close()` itself, since it runs in the thread that may hold the
+receiver's lock. A launch whose handler raises is logged at
+`WARNING` and its listener closed; the service serves the others.
+
+A service with an accept loop of its own takes each handoff with
+`Receiver.receive()` and then owns it:
+
+```python
+import threading
+
+from postern.handlers import HandoffError, Receiver
+
+with Receiver('/run/files/control.sock') as receiver:
     while True:
         try:
             handoff = receiver.receive()                 # one per launch
@@ -480,10 +512,6 @@ def serve(handoff):
                     ...                                      # an ordinary TCP connection
                 except OSError:
                     pass                                     # the guest reset it: not the hatch's end
-
-# The controller:
-sandbox = Sandbox(SandboxProfile(), hatch=TcpSocketHatch(8080, to_service('/run/files/control.sock')))
-sandbox.run(['curl', 'http://127.0.0.1:8080/x'])
 ```
 
 Two network namespaces cannot be joined by a connection: a TCP connection lives in
@@ -550,7 +578,9 @@ async def serve(handoff, handle):
 ```
 
 `Receiver.receive()` blocks, so such a service calls it in a thread
-(`await asyncio.to_thread(receiver.receive)`).
+(`await asyncio.to_thread(receiver.receive)`). Nothing here caps the connections:
+`asyncio.start_server` accepts every one the guest opens, where `on_thread` stops
+accepting at `max_conns`. Bound them in `handle`.
 
 The listener lives in one launch's namespace, so only that launch's guest can
 connect, and two launches' connections arrive on two `Handoff`s, each with its
@@ -777,8 +807,8 @@ without one, and no sandbox runs there anyway.
   - `to_stdio_of(choose, *, max_conns=8, grace=5.0)` does so with the command `choose(stream) -> Process | None` picks: return `Process(argv, cwd=None, env=None, stderr=DEVNULL)` to hand the connection to a subprocess as its stdio, or `None` to refuse. postern spawns it, so the descriptor is in ordinary-stdio shape (blocking, no signal-driven I/O, no socket timeouts) before there is a child to race. `Stream` is `.conn`, `.hatch` (the name, or a TCP port in decimal) and `.token`; `Stream.read_preamble(max_bytes, timeout)` bounds a preamble read without touching socket flags. Do not use `settimeout` for that: the command shares the descriptor.
   - `Process.from_popen(popen)` adopts a subprocess you spawned yourself, for what the declarative form does not cover (`pass_fds`). An already-spawned verdict can only be validated, and it has none of the declarative path's `stderr`/`env`/`cwd` defaults.
   - `stderr=PIPE` is refused because nothing drains it and the command would deadlock; `stderr=STDOUT` is refused because stdout is the guest socket, so it would relay host-path diagnostics to the guest. Checked when the handler or `Process(argv)` is made, and by detection for an adopted `Popen` where the platform allows, since `subprocess` keeps no record of the `stderr` it was passed.
-  - `on_thread(handle, *, max_conns=8)` calls `handle(connection, launch_token)` per connection on a thread in the controller, and closes the connection when it returns.
-  - A service's side: `Receiver(path, *, mode=0o600)` binds a service's control socket, a Unix `SOCK_SEQPACKET` socket so that each handoff is one message: `.receive()` → `Handoff` per launch (raises `HandoffError` for one bad control connection, which the loop should skip), `.close()` removes the socket file and ends a `.receive()` waiting on it (which raises `OSError`).
+  - `on_thread(handle, *, max_conns=8)` calls `handle(connection, launch_token)` per connection on a thread, and closes the connection when it returns.
+  - A service's side: `Receiver(path, *, mode=0o600)` binds a service's control socket, a Unix `SOCK_SEQPACKET` socket so that each handoff is one message: `.serve(handler)` gives each launch's `Handoff` to `handler` on a thread of its own and ends what it started when the launch ends or the receiver is closed, so the three handlers above serve in a service as in the controller; `.receive()` → `Handoff` per launch, for a service with a loop of its own (raises `HandoffError` for one bad control connection, which the loop should skip); `.close()` removes the socket file and ends a `.receive()` waiting on it (which raises `OSError`) or a `.serve()` (which returns).
   - `Handoff` — `.name` for a Unix socket hatch or `.guest_port` for a TCP one, the other `None`; `.token`, the launch's `launch_token` (`b''` if none); `.listener` and `.control`, the sockets an event loop registers (a waiting connection, the launch's end); `.accept()` polls both for a thread per launch → the next connection, or `None` once the launch ends; `.accept_connections()` is a context manager giving an iterator of those connections, which closes the handoff on leaving; `.close()`, and a context manager itself. `handing(handler, listener, token, *, name=None, guest_port=None)` is the context manager a launch calls a handler through, for a test with a listener of its own. `check_token(token)` raises `TypeError` or `ValueError` unless `token` is `bytes` of at most `MAX_TOKEN` (256): the rule every launch and `Handoff` applies.
 - `Sandbox.accessor()` / `postern.Workspace(dir)` — a reference-closed handle to a workspace; `WorkspacePath` is its `pathlib`-like facade. `.pack_tar(f, *, exclude=…)` and `.restore_tar(f, *, max_entries=…, max_bytes=…)` → `WorkspaceReport`; `ws / 'a/b'`, `.iterdir()`, `.walk()`, `.open()`, `.read_bytes()`. `reference_closed_filter` plugs into `tarfile.extractall(filter=...)`, member-vetting only — see below.
 - `available()` — whether bubblewrap is on the PATH.

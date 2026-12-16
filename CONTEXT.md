@@ -90,15 +90,16 @@ gates the host opens.
   launch bwrap cannot set up calls none. `postern.handlers` ships three, named
   for where a connection is served: `to_service` (another process), `to_stdio`
   and `to_stdio_of` (a command per connection, the connection as its stdin and
-  stdout), `on_thread` (a function per connection, on a thread in the
-  controller). No byte passes through postern or the guest.
+  stdout), `on_thread` (a function per connection, on a thread). The last
+  three serve in the controller, or in a service through `Receiver.serve`. No byte passes through postern or the guest.
 
 - **Handoff** — one launch's listener for one socket hatch (`Handoff`): the
   listening socket, the hatch's name or guest port, the **launch token**, and a
   control connection that hangs up when the launch ends. Whatever takes one
   owns it and closes it: the handler it is called with, or a **service** (the
   process `to_service` hands a listener to, over its **control socket**), which
-  takes its own from a `Receiver`. Closing the launch's **Process** hangs up
+  takes its own from a `Receiver`. `Receiver.serve(handler)` gives each to a
+  handler and ends it with the launch, as the controller does. Closing the launch's **Process** hangs up
   the control connection, and for a shipped handler stops accepting, shuts down
   open connections, reaps their commands, and waits up to 5 seconds for the
   launch's threads.
