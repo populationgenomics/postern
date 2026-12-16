@@ -597,6 +597,18 @@ class _Spawner:
         self._queue: queue.SimpleQueue[collections.abc.Callable[[], None]] = queue.SimpleQueue()
         self._thread: threading.Thread | None = None
 
+    def reset_after_fork(self) -> None:
+        """Start afresh in a forked child, which has a copy of this object and not its thread.
+
+        A fork copies the lock as it stood, and another thread may have held it: it
+        would stay held here, where nothing can release it, and every launch would
+        wait on it for good. A spawn still queued is the parent's to run, and the
+        spawning thread is the parent's too.
+        """
+        self._lock = threading.Lock()
+        self._queue = queue.SimpleQueue()
+        self._thread = None
+
     def call(self, fn: collections.abc.Callable[[], _T], discard: collections.abc.Callable[[_T], None]) -> _T:
         """Run ``fn`` on the spawning thread and return its result, or raise its error.
 
@@ -628,6 +640,7 @@ class _Spawner:
 # Process-wide, not per Sandbox: the thread must outlive every guest it launched,
 # and the only lifetime that does so is the controller process's.
 _spawner = _Spawner()
+os.register_at_fork(after_in_child=_spawner.reset_after_fork)
 
 
 def _read_init_pid(info_fd: int) -> int | None:

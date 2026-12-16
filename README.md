@@ -175,6 +175,24 @@ bwrap itself, so a process-wide reaper (a `SIGCHLD` set to `SIG_IGN`, a
 `waitpid(-1)` loop) makes a run raise `ChildProcessError` rather than report a
 status it never saw.
 
+**A process that forks.** postern starts every bwrap from one long-lived thread:
+`--die-with-parent` follows the thread that started bwrap, not the process. A
+fork (`os.fork()`, or `multiprocessing` with its `fork` start method) copies that
+thread's lock and queue and not the thread, so postern resets them in the child
+(`os.register_at_fork`), and the child launches for itself.
+
+That is all postern repairs in the child. A fork also copies every open
+descriptor (`O_CLOEXEC` acts on `exec`, not on `fork`) and every object. So fork
+only while no launch is running and no hatch is serving: a pre-forking server
+forks its workers once `verify()` has returned, before anything is launched or
+served. A child forked across a running launch holds that launch's pipes and
+control sockets, so a close in the parent is not always seen at the other end
+while the child lives; and it holds the launch's `Process`, whose `close()`
+there kills the parent's guest and raises `ChildProcessError`. A process that
+is already launching, or that uses a `GrpcHatch`, starts its workers with
+`multiprocessing`'s `forkserver` or `spawn` start method instead: gRPC registers
+a fork handler of its own, as above.
+
 **Fail-closed boot check.** Every control is enforced on the launch path: the
 strict `--unshare-*` flags make bwrap abort if it can't create the namespaces,
 apply `--uid`, or drop capabilities, and the seccomp loader refuses an uncovered
