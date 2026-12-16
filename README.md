@@ -453,9 +453,12 @@ with Receiver('/run/files/control.sock') as receiver:   # mode 0600
 
 def serve(handoff):
     with handoff.connections() as conns:                 # closes the handoff on leaving
-        for conn in conns:                               # ends once the launch does
+        for conn in conns:                               # ends once the launch's Process is closed
             with conn:
-                ...                                      # an ordinary TCP connection
+                try:
+                    ...                                  # an ordinary TCP connection
+                except OSError:
+                    pass                                 # the guest reset it: this connection's end, not the hatch's
 
 # The controller:
 sandbox = Sandbox(SandboxProfile(), hatch=TcpSocketHatch(8080, to_service('/run/files/control.sock')))

@@ -58,18 +58,24 @@ such a handler starts. A handoff whose handler raises is closed by postern.
 
     def serve(handoff):
         with handoff.connections() as conns:      # closes the handoff on leaving
-            for conn in conns:                    # ends once the launch does
+            for conn in conns:                    # ends once the launch's Process is closed
                 with conn:
-                    ...                           # an ordinary TCP connection
+                    try:
+                        ...                       # an ordinary TCP connection
+                    except OSError:
+                        pass                      # the guest reset it: this connection's end, not the hatch's
 
     # The controller:
     sandbox = Sandbox(profile, hatch=TcpSocketHatch(8080, to_service('/run/files/control.sock')))
     sandbox.run(['curl', 'http://127.0.0.1:8080/x'], launch_token=b'launch-17')   # handoff.token
 
 A service learns a launch has ended when postern closes that launch's control
-connection, which it does when the run is closed. A guest's namespace going away
-does not close a socket in it, so without that signal a service would hold every
-launch's listener for good.
+connection, which it does when the launch's `postern.Process` is closed, not
+when the guest exits. A guest's namespace going away does not close a socket in
+it, so without that signal a service would hold every launch's listener for
+good. An exception that leaves the ``connections()`` block closes the handoff,
+and the guest can raise one in a loop's body by resetting a connection: contain
+it to the connection, as above, or the hatch is gone for the rest of the launch.
 
 `Handoff.connections` is for a thread per launch. Each connection it yields is
 one `Handoff.accept` returned, which polls the listener and the control
@@ -254,8 +260,10 @@ class Handoff:
 
         Yields:
             An iterator of :meth:`accept`'s connections, each blocking and the
-            caller's to close. It ends once the launch has ended or the handoff
-            was closed, and raises what :meth:`accept` raises.
+            caller's to close. It ends once the launch has ended (its
+            `postern.Process` was closed) or the handoff was closed, and raises
+            what :meth:`accept` raises. It learns either only when asked for the
+            next connection: one being served is not interrupted.
         """
         with self:
             yield iter(self.accept, None)
