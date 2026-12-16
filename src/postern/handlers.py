@@ -37,7 +37,7 @@ warning says otherwise.
 
 Any other callable taking a `Handoff` is a handler too. The handoff is the
 handler's once it returns: it closes it, or gives it to what will, when the
-launch ends, which `Handoff.connections` and `Handoff.control` report. postern
+launch ends, which `Handoff.accept_connections` and `Handoff.control` report. postern
 closes neither socket of a handoff a handler has taken, and waits for nothing
 such a handler starts. A handoff whose handler raises is closed by postern.
 
@@ -57,13 +57,13 @@ such a handler starts. A handoff whose handler raises is closed by postern.
             threading.Thread(target=serve, args=(handoff,)).start()
 
     def serve(handoff):
-        with handoff.connections() as conns:      # closes the handoff on leaving
-            for conn in conns:                    # ends once the launch's Process is closed
-                with conn:
+        with handoff.accept_connections() as connection_queue:   # closes the handoff on leaving
+            for connection in connection_queue:                  # ends once the launch's Process is closed
+                with connection:
                     try:
-                        ...                       # an ordinary TCP connection
+                        ...                                      # an ordinary TCP connection
                     except OSError:
-                        pass                      # the guest reset it: this connection's end, not the hatch's
+                        pass                                     # the guest reset it: not the hatch's end
 
     # The controller:
     sandbox = Sandbox(profile, hatch=TcpSocketHatch(8080, to_service('/run/files/control.sock')))
@@ -73,11 +73,11 @@ A service learns a launch has ended when postern closes that launch's control
 connection, which it does when the launch's `postern.Process` is closed, not
 when the guest exits. A guest's namespace going away does not close a socket in
 it, so without that signal a service would hold every launch's listener for
-good. An exception that leaves the ``connections()`` block closes the handoff,
+good. An exception that leaves the ``accept_connections()`` block closes the handoff,
 and the guest can raise one in a loop's body by resetting a connection: contain
 it to the connection, as above, or the hatch is gone for the rest of the launch.
 
-`Handoff.connections` is for a thread per launch. Each connection it yields is
+`Handoff.accept_connections` is for a thread per launch. Each connection it yields is
 one `Handoff.accept` returned, which polls the listener and the control
 connection, and accepts from the listener once a connection waits there. An
 event loop uses neither: it registers `Handoff.listener` with its loop to
@@ -255,7 +255,7 @@ class Handoff:
                 self._release()
 
     @contextlib.contextmanager
-    def connections(self) -> Generator[Iterator[socket.socket], None, None]:
+    def accept_connections(self) -> Generator[Iterator[socket.socket], None, None]:
         """The guest's connections in turn, for a handler with a thread per launch; closes the handoff on leaving.
 
         Yields:

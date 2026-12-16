@@ -437,8 +437,8 @@ def test_a_handoff_is_its_handlers_to_close_once_the_handler_has_returned(serve)
     (handoff,) = kept
     served.close()
     assert handoff.listener.fileno() != -1, 'postern closes nothing under the handler that took it'
-    with handoff.connections() as connections:
-        assert list(connections) == [], 'the control connection hung up: the launch has ended'
+    with handoff.accept_connections() as connection_queue:
+        assert list(connection_queue) == [], 'the control connection hung up: the launch has ended'
     assert handoff.listener.fileno() == -1
 
 
@@ -446,8 +446,8 @@ def test_a_handler_with_a_thread_of_its_own_serves_until_the_launch_ends_and_clo
     started = []
 
     def serving(handoff):
-        with handoff.connections() as connections:
-            for connection in connections:
+        with handoff.accept_connections() as connection_queue:
+            for connection in connection_queue:
                 with connection:
                     connection.sendall(connection.recv(16))
 

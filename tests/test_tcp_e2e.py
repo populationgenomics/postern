@@ -69,8 +69,8 @@ class _Echo:
             serving.start()
 
     def _serve(self, handoff: Handoff) -> None:
-        with handoff.connections() as conns:
-            for conn in conns:
+        with handoff.accept_connections() as connection_queue:
+            for conn in connection_queue:
                 with conn:
                     data = b''
                     while chunk := conn.recv(4096):

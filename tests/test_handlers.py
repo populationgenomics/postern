@@ -323,12 +323,12 @@ def test_closing_a_handoff_ends_an_accept_waiting_on_it(tmp_path: pathlib.Path):
         assert result == [None]
 
 
-def test_connections_yields_each_connection_until_the_launch_ends_and_then_closes_the_handoff(tmp_path: pathlib.Path):
+def test_accept_connections_yields_each_until_the_launch_ends_and_then_closes_the_handoff(tmp_path: pathlib.Path):
     served: list[bytes] = []
 
     def serve(handoff: Handoff) -> None:
-        with handoff.connections() as conns:
-            for conn in conns:
+        with handoff.accept_connections() as connection_queue:
+            for conn in connection_queue:
                 with conn:
                     served.append(conn.recv(1))
                     conn.sendall(b'.')
@@ -351,13 +351,13 @@ def test_connections_yields_each_connection_until_the_launch_ends_and_then_close
         assert handoff.listener.fileno() == -1
 
 
-def test_leaving_connections_on_an_exception_closes_the_handoff(tmp_path: pathlib.Path):
+def test_leaving_accept_connections_on_an_exception_closes_the_handoff(tmp_path: pathlib.Path):
     with Receiver(tmp_path / 'h.sock') as receiver, _launch(receiver, socket.create_server(('127.0.0.1', 0))):
         handoff = receiver.receive()
-        with pytest.raises(RuntimeError, match='serving failed'), handoff.connections() as conns:
+        with pytest.raises(RuntimeError, match='serving failed'), handoff.accept_connections() as connection_queue:
             raise RuntimeError('serving failed')
         assert handoff.listener.fileno() == -1
-        assert list(conns) == []
+        assert list(connection_queue) == []
 
 
 async def _serve_in_a_loop(

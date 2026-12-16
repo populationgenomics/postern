@@ -455,13 +455,13 @@ with Receiver('/run/files/control.sock') as receiver:   # mode 0600
         threading.Thread(target=serve, args=(handoff,)).start()
 
 def serve(handoff):
-    with handoff.connections() as conns:                 # closes the handoff on leaving
-        for conn in conns:                               # ends once the launch's Process is closed
-            with conn:
+    with handoff.accept_connections() as connection_queue:   # closes the handoff on leaving
+        for connection in connection_queue:                  # ends once the launch's Process is closed
+            with connection:
                 try:
-                    ...                                  # an ordinary TCP connection
+                    ...                                      # an ordinary TCP connection
                 except OSError:
-                    pass                                 # the guest reset it: this connection's end, not the hatch's
+                    pass                                     # the guest reset it: not the hatch's end
 
 # The controller:
 sandbox = Sandbox(SandboxProfile(), hatch=TcpSocketHatch(8080, to_service('/run/files/control.sock')))
@@ -504,11 +504,11 @@ relay in the guest. Per launch:
    bwrap's status and its own error.
 4. When the run is closed, postern ends each handoff. For `to_service` that
    closes the launch's control connection, which the service sees closed:
-   `Handoff.connections()` yields no more and `Handoff.accept()` returns `None`.
+   `Handoff.accept_connections()` yields no more and `Handoff.accept()` returns `None`.
    A namespace that goes away does not close a socket in it, so this is the
    service's only signal.
 
-`Handoff.connections()`, as above, is for a service with a thread per launch.
+`Handoff.accept_connections()`, as above, is for a service with a thread per launch.
 Each connection it yields is one `Handoff.accept()` returned, which polls the
 listener and the control connection, and accepts from the listener once a
 connection waits there. A service on an event loop uses neither: it registers
@@ -761,7 +761,7 @@ without one, and no sandbox runs there anyway.
   - `stderr=PIPE` is refused because nothing drains it and the command would deadlock; `stderr=STDOUT` is refused because stdout is the guest socket, so it would relay host-path diagnostics to the guest. Checked when the handler or `Process(argv)` is made, and by detection for an adopted `Popen` where the platform allows, since `subprocess` keeps no record of the `stderr` it was passed.
   - `on_thread(handle, *, max_conns=8)` calls `handle(connection, launch_token)` per connection on a thread in the controller, and closes the connection when it returns.
   - A service's side: `Receiver(path, *, mode=0o600)` binds a service's control socket, a Unix `SOCK_SEQPACKET` socket so that each handoff is one message: `.receive()` → `Handoff` per launch (raises `HandoffError` for one bad control connection, which the loop should skip), `.close()` removes the socket file and ends a `.receive()` waiting on it (which raises `OSError`).
-  - `Handoff` — `.name` for a Unix socket hatch or `.guest_port` for a TCP one, the other `None`; `.token`, the launch's `launch_token` (`b''` if none); `.listener` and `.control`, the sockets an event loop registers (a waiting connection, the launch's end); `.accept()` polls both for a thread per launch → the next connection, or `None` once the launch ends; `.connections()` is a context manager giving an iterator of those connections, which closes the handoff on leaving; `.close()`, and a context manager itself. `handing(handler, listener, token, *, name=None, guest_port=None)` is the context manager a launch calls a handler through, for a test with a listener of its own. `check_token(token)` raises `TypeError` or `ValueError` unless `token` is `bytes` of at most `MAX_TOKEN` (256): the rule every launch and `Handoff` applies.
+  - `Handoff` — `.name` for a Unix socket hatch or `.guest_port` for a TCP one, the other `None`; `.token`, the launch's `launch_token` (`b''` if none); `.listener` and `.control`, the sockets an event loop registers (a waiting connection, the launch's end); `.accept()` polls both for a thread per launch → the next connection, or `None` once the launch ends; `.accept_connections()` is a context manager giving an iterator of those connections, which closes the handoff on leaving; `.close()`, and a context manager itself. `handing(handler, listener, token, *, name=None, guest_port=None)` is the context manager a launch calls a handler through, for a test with a listener of its own. `check_token(token)` raises `TypeError` or `ValueError` unless `token` is `bytes` of at most `MAX_TOKEN` (256): the rule every launch and `Handoff` applies.
 - `Sandbox.accessor()` / `postern.Workspace(dir)` — a reference-closed handle to a workspace; `WorkspacePath` is its `pathlib`-like facade. `.pack_tar(f, *, exclude=…)` and `.restore_tar(f, *, max_entries=…, max_bytes=…)` → `WorkspaceReport`; `ws / 'a/b'`, `.iterdir()`, `.walk()`, `.open()`, `.read_bytes()`. `reference_closed_filter` plugs into `tarfile.extractall(filter=...)`, member-vetting only — see below.
 - `available()` — whether bubblewrap is on the PATH.
 
