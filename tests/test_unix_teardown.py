@@ -210,17 +210,12 @@ def test_ending_the_launch_tears_down_an_in_flight_splice(heartbeat: pathlib.Pat
         assert _wait_until(lambda: not _beating(heartbeat)), 'ending the launch left a subprocess running'
 
 
-def test_the_controller_process_can_still_exit(tmp_path: pathlib.Path) -> None:
-    """A splice blocked on a stranded pipe must not wedge the whole controller.
-
-    A connection's thread is not a daemon, so one that ending the launch cannot
-    unblock stops the interpreter from ever exiting.
-    """
+def test_a_launch_nobody_ended_does_not_keep_the_controller_from_exiting() -> None:
+    """The threads accepting and serving a launch's connections are daemons: only ending the launch waits for them."""
     src = str(pathlib.Path(__file__).resolve().parent.parent / 'src')
-    argv = _command(tmp_path / 'heartbeat')
     script = (
         f'import sys; sys.path.insert(0, {src!r})\n'
-        'import os, socket, tempfile, time\n'
+        'import os, socket, tempfile, threading, time\n'
         'from postern.handlers import handing, to_stdio\n'
         # A directory of its own, short: pytest's tmp_path can outgrow a sockaddr_un.
         'with tempfile.TemporaryDirectory(prefix="postern-") as directory:\n'
@@ -228,15 +223,18 @@ def test_the_controller_process_can_still_exit(tmp_path: pathlib.Path) -> None:
         '    listener = socket.socket(socket.AF_UNIX)\n'
         '    listener.bind(path)\n'
         '    listener.listen()\n'
-        f'    with handing(to_stdio({argv!r}, grace=1.0), listener, name="x"):\n'
-        '        with socket.socket(socket.AF_UNIX) as c:\n'
-        '            c.connect(path)\n'
-        '            c.sendall(b"req\\n")\n'
-        '            time.sleep(1.5)\n'
+        '    launch = handing(to_stdio(["cat"]), listener, name="x")\n'
+        '    launch.__enter__()\n'
+        '    client = socket.socket(socket.AF_UNIX)\n'
+        '    client.connect(path)\n'
+        '    client.sendall(b"req\\n")\n'
+        '    assert client.recv(4) == b"req\\n"\n'
+        '    names = sorted(thread.name for thread in threading.enumerate() if thread.name.startswith("postern-x-"))\n'
+        '    assert names == ["postern-x-accept", "postern-x-conn"], names\n'
     )
     proc = subprocess.Popen([sys.executable, '-c', script])
     try:
-        assert proc.wait(timeout=60) == 0, 'the controller did not exit cleanly'
+        assert proc.wait(timeout=30) == 0, 'the controller did not exit cleanly'
     except subprocess.TimeoutExpired:
         proc.kill()
-        pytest.fail('the controller could not exit with a splice still in flight')
+        pytest.fail('a launch nobody ended kept the controller from exiting')

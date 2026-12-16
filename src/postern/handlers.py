@@ -697,7 +697,8 @@ class _Connections:
         self._lock = threading.Lock()
         self._live: dict[socket.socket, threading.Thread] = {}
         self._ended = False
-        self._acceptor = threading.Thread(target=self._accept, name=f'postern-{self._hatch}-accept')
+        # Daemons, so a launch nobody ended does not keep the interpreter from exiting; end() does the waiting.
+        self._acceptor = threading.Thread(target=self._accept, name=f'postern-{self._hatch}-accept', daemon=True)
         self._acceptor.start()
 
     def _accept(self) -> None:
@@ -718,7 +719,7 @@ class _Connections:
             return False
         if connection is None:
             return False
-        thread = threading.Thread(target=self._run, args=(connection,), name=f'postern-{self._hatch}-conn')
+        thread = threading.Thread(target=self._run, args=(connection,), name=f'postern-{self._hatch}-conn', daemon=True)
         with self._lock:
             if self._ended:
                 connection.close()
