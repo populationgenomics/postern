@@ -398,7 +398,11 @@ lock.
 - A `GrpcHatch` servicer runs on its launch's own pool ([above](#grpc-hatch)).
 - None of these threads may `os.fork()`: a fork copies only the forking thread,
   and whatever lock another thread held stays held in the child. postern itself
-  starts every child with `posix_spawn`.
+  starts bwrap and the port opener with `posix_spawn`, and a `to_stdio` command
+  with `subprocess`, which on Linux starts it with `vfork`: neither runs Python
+  or a `pthread_atfork` handler in the child. A `Popen` of your own given to
+  `Process.from_popen` is a fork if it has a `preexec_fn`, which also runs Python
+  in the child, or a `user=`, `group=` or `extra_groups=`.
 
 **Closing.** Closing a launch's `Process` (which `run()` does) stops the guest
 first, so every open connection reads end-of-stream. postern then hangs up each
@@ -745,7 +749,7 @@ without one, and no sandbox runs there anyway.
   - `to_service(path, *, timeout=10.0)` hands the listener to the service whose control socket is `path`.
   - `to_stdio(argv, *, cwd=None, env=None, stderr=DEVNULL, max_conns=8, grace=5.0)` runs `argv` per connection, with the connection as its stdin and stdout.
   - `to_stdio_of(choose, *, max_conns=8, grace=5.0)` does so with the command `choose(stream) -> Process | None` picks: return `Process(argv, cwd=None, env=None, stderr=DEVNULL)` to hand the connection to a subprocess as its stdio, or `None` to refuse. postern spawns it, so the descriptor is in ordinary-stdio shape (blocking, no signal-driven I/O, no socket timeouts) before there is a child to race. `Stream` is `.conn`, `.hatch` (the name, or a TCP port in decimal) and `.token`; `Stream.read_preamble(max_bytes, timeout)` bounds a preamble read without touching socket flags. Do not use `settimeout` for that: the command shares the descriptor.
-  - `Process.from_popen(popen)` adopts a subprocess you spawned yourself, for what the declarative form does not cover (`pass_fds`, `user=`, an rlimit). An already-spawned verdict can only be validated, and it has none of the declarative path's `stderr`/`env`/`cwd` defaults.
+  - `Process.from_popen(popen)` adopts a subprocess you spawned yourself, for what the declarative form does not cover (`pass_fds`). An already-spawned verdict can only be validated, and it has none of the declarative path's `stderr`/`env`/`cwd` defaults.
   - `stderr=PIPE` is refused because nothing drains it and the command would deadlock; `stderr=STDOUT` is refused because stdout is the guest socket, so it would relay host-path diagnostics to the guest. Checked when the handler or `Process(argv)` is made, and by detection for an adopted `Popen` where the platform allows, since `subprocess` keeps no record of the `stderr` it was passed.
   - `on_thread(handle, *, max_conns=8)` calls `handle(connection, launch_token)` per connection on a thread in the controller, and closes the connection when it returns.
   - A service's side: `Receiver(path, *, mode=0o600)` binds a service's control socket, a Unix `SOCK_SEQPACKET` socket so that each handoff is one message: `.receive()` → `Handoff` per launch (raises `HandoffError` for one bad control connection, which the loop should skip), `.close()` removes the socket file and ends a `.receive()` waiting on it (which raises `OSError`).

@@ -295,9 +295,8 @@ class Process:
     def from_popen(cls, proc: subprocess.Popen[bytes]) -> Process:
         """Adopt a `Popen` you spawned yourself: you own the descriptor hygiene.
 
-        The escape hatch for what ``argv``/``cwd``/``env``/``stderr`` do not cover —
-        ``pass_fds``, ``user=``/``group=`` to run a command as a per-tenant uid, an
-        rlimit in ``preexec_fn``. The child is already running by the time postern
+        The escape hatch for what ``argv``/``cwd``/``env``/``stderr`` do not cover,
+        ``pass_fds`` for one. The child is already running by the time postern
         sees this verdict, so the connection cannot be normalised without racing it;
         postern *validates* instead and refuses a connection that is not in
         ordinary-stdio shape, naming the reason. That is loud rather than silently
@@ -308,6 +307,14 @@ class Process:
         ``start_new_session=True``; without the latter ``pgid`` is ``None`` and
         teardown can only signal the command itself, so a background child it leaves
         behind keeps the guest's connection open.
+
+        Some arguments make ``subprocess`` fork the controller, where it otherwise
+        uses ``vfork`` on Linux. ``preexec_fn`` forks and runs Python in the child:
+        a copy of this one thread, in which whatever lock another thread held stays
+        held. Do not pass it. ``user=``, ``group=`` and ``extra_groups=`` fork too,
+        which runs every ``pthread_atfork`` handler a library registered. For an
+        rlimit or another uid, put a wrapper in ``argv`` instead (``prlimit``,
+        ``setpriv``).
 
         **This drops three defaults that are security properties.** A `Popen` you
         built has none of them unless you passed them yourself:

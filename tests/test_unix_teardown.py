@@ -210,6 +210,43 @@ def test_ending_the_launch_tears_down_an_in_flight_splice(heartbeat: pathlib.Pat
         assert _wait_until(lambda: not _beating(heartbeat)), 'ending the launch left a subprocess running'
 
 
+@pytest.mark.skipif(
+    sys.platform != 'linux', reason='glibc registers fork handlers, and subprocess uses vfork, on Linux'
+)
+def test_starting_a_command_runs_no_fork_handler_in_the_controller() -> None:
+    """A fork of a threaded controller runs every ``pthread_atfork`` handler; the spawn of a command must not be one.
+
+    In a subprocess: a fork handler cannot be unregistered.
+    """
+    src = str(pathlib.Path(__file__).resolve().parent.parent / 'src')
+    script = (
+        f'import sys; sys.path.insert(0, {src!r})\n'
+        'import ctypes, os, socket, tempfile\n'
+        'from postern.handlers import handing, to_stdio\n'
+        'handler = ctypes.CFUNCTYPE(None)\n'
+        'forks = []\n'
+        'before_fork = handler(lambda: forks.append(1))\n'
+        'register = ctypes.CDLL(None).__register_atfork\n'
+        'register.argtypes = [handler, handler, handler, ctypes.c_void_p]\n'
+        'register(before_fork, handler(0), handler(0), None)\n'
+        'with tempfile.TemporaryDirectory(prefix="postern-") as directory:\n'
+        '    path = os.path.join(directory, "x.sock")\n'
+        '    listener = socket.socket(socket.AF_UNIX)\n'
+        '    listener.bind(path)\n'
+        '    listener.listen()\n'
+        '    with handing(to_stdio(["cat"]), listener, name="x"), socket.socket(socket.AF_UNIX) as client:\n'
+        '        client.connect(path)\n'
+        '        client.sendall(b"req\\n")\n'
+        '        assert client.recv(4) == b"req\\n"\n'
+        'served = len(forks)\n'
+        'os.waitpid(os.fork() or os._exit(0), 0)\n'
+        'print(served, len(forks))\n'
+    )
+    out = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True, timeout=60, check=False)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.split() == ['0', '1'], 'the command was started with a fork, or the handler never fires'
+
+
 def test_a_launch_nobody_ended_does_not_keep_the_controller_from_exiting() -> None:
     """The threads accepting and serving a launch's connections are daemons: only ending the launch waits for them."""
     src = str(pathlib.Path(__file__).resolve().parent.parent / 'src')
