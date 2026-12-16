@@ -1703,8 +1703,8 @@ class Sandbox:
         and its answer must be this postern's version, as must the launcher's. With
         a TCP socket hatch, the port opener's must too. The trivial launch serves
         the hatches like any other, with an empty token: each socket hatch's
-        handler is called with a handoff that ends at once, so the service a
-        `handlers.to_service` one names must take a connection, and a
+        handler is called with a handoff that ends at once, so the control
+        socket a `handlers.to_service` one names must be listening, and a
         `postern.grpc.GrpcHatch`'s servicer factories are called.
 
         Raises:

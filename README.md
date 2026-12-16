@@ -492,7 +492,9 @@ relay in the guest. Per launch:
    start the command. `to_service` connects to the service's control socket and
    sends the listener (`SCM_RIGHTS`), the guest port and the launch's token; a
    service that cannot be reached within `timeout` (10 s) fails the launch with
-   `ConnectionError` before the guest runs. A launch that bwrap cannot set up (a
+   `ConnectionError` before the guest runs. Reached means its control socket
+   listens and has room in its backlog: postern does not wait for the service to
+   take the handoff. A launch that bwrap cannot set up (a
    required bind whose source is missing, a namespace it may not create) starts
    no init, so no handler is called for it: a handoff means that the launch's
    sandbox was set up. Such a launch is reported as any launch's is, with

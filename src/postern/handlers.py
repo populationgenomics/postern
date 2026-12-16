@@ -610,8 +610,11 @@ def to_service(path: str | os.PathLike[str], *, timeout: float = _SERVICE_TIMEOU
 
     Args:
         path: The control socket a `Receiver` listens on.
-        timeout: Seconds the service has to take a connection on it, which fails
-            the launch with ``ConnectionError`` when it does not.
+        timeout: Seconds postern has to connect to it and send the handoff, past
+            which the launch fails with ``ConnectionError``. It covers reaching a
+            listening socket, not the service taking the handoff: a connection
+            waits in the socket's backlog, so a service that listens and never
+            calls `Receiver.receive` fails no launch until the backlog is full.
 
     Returns:
         The handler, for `postern.tcp.TcpSocketHatch` or
