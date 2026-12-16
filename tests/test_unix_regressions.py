@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Sequence
 
 import pytest
 
@@ -153,13 +154,13 @@ def test_grace_zero_still_reaps(serve, monkeypatch: pytest.MonkeyPatch) -> None:
         return verdict
 
     graces: list[float] = []
-    real_reap = _stdio._reap
+    real_reap = _stdio._reap_all
 
-    def spy(proc: subprocess.Popen[bytes], grace: float, pgid: int | None = None) -> None:
+    def spy(commands: Sequence[tuple[subprocess.Popen[bytes], int | None]], grace: float) -> None:
         graces.append(grace)
-        real_reap(proc, grace, pgid)
+        real_reap(commands, grace)
 
-    monkeypatch.setattr(_stdio, '_reap', spy)
+    monkeypatch.setattr(_stdio, '_reap_all', spy)
     hatch = serve(to_stdio_of(choose, max_conns=6, grace=0.0), name='z')
     with contextlib.ExitStack() as conns:
         try:
@@ -173,7 +174,7 @@ def test_grace_zero_still_reaps(serve, monkeypatch: pytest.MonkeyPatch) -> None:
     # The reap must have run at the handler's grace, not at the contract-rejection
     # budget; without this the test can pass vacuously.
     assert graces, 'no reap ran at all'
-    assert all(g == 0.0 for g in graces), f'grace=0.0 never reached _reap: {graces}'
+    assert all(g == 0.0 for g in graces), f'grace=0.0 never reached _reap_all: {graces}'
     pids = [v.proc.pid for v in verdicts if v.proc is not None]
     assert _wait_until(lambda: not [pid for pid in pids if _is_zombie(pid)], timeout=30), (
         f'unreaped zombies at grace=0.0: {[pid for pid in pids if _is_zombie(pid)]}'

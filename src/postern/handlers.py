@@ -687,7 +687,7 @@ class _Connections:
         self,
         handoff: Handoff,
         serve: Callable[[socket.socket], None],
-        stop: Callable[[socket.socket], None],
+        stop: Callable[[Sequence[socket.socket]], None],
         max_conns: int,
     ) -> None:
         """Start accepting ``handoff``'s connections.
@@ -696,8 +696,8 @@ class _Connections:
             handoff: The launch's handoff, closed when accepting stops.
             serve: Called on a connection's thread to serve it to its end; the
                 connection is closed when it returns. It must not raise.
-            stop: Called by :meth:`end` for each connection still being served, to
-                make its ``serve`` return.
+            stop: Called once by :meth:`end` with the connections still being
+                served, to make each one's ``serve`` return.
             max_conns: Connections served at once.
         """
         self._handoff = handoff
@@ -768,8 +768,7 @@ class _Connections:
             self._ended = True
             live = dict(self._live)
         self._slots.release()  # an accept loop waiting at the cap
-        for connection in live:
-            self._stop(connection)
+        self._stop(list(live))
         running = _threads.outliving([self._acceptor, *live.values()], time.monotonic() + _END_TIMEOUT_S)
         if running:
             log.warning(
@@ -843,9 +842,10 @@ def on_thread(
                 # So that the guest reads end-of-stream, as for a refusal, and not a reset for what it had sent.
                 _stdio.drain(connection, _stdio.DEFAULT_GRACE)
 
-        def stop(connection: socket.socket) -> None:
+        def stop(connections: Sequence[socket.socket]) -> None:
             ended.set()
-            _stdio.unblock(connection)
+            for connection in connections:
+                _stdio.unblock(connection)
 
         connections = _Connections(handoff, serve, stop, max_conns)
         handoff._endings.callback(connections.end)  # noqa: SLF001 — this module's own
@@ -885,6 +885,8 @@ def to_stdio_of(
         grace: Seconds to wait for a command to exit after ``SIGTERM`` before
             ``SIGKILL``, and for the guest to stop sending before a refused
             connection is closed. It bounds teardown, not the stream's lifetime.
+            The commands still running when the launch ends are terminated
+            together and share one such wait.
 
     Returns:
         The handler, for `postern.unix.UnixSocketHatch` or

@@ -442,18 +442,24 @@ class Process:
 
         A verdict that never reached :meth:`_attach` has nothing to reap.
         """
-        with self._lock:
-            if self._disposed:
-                return
-            self._disposed = True
-        if self._proc is None:
+        command = self._take_command()
+        if command is None:
             return
         try:
-            _reap(self._proc, grace, self._pgid)
+            proc, pgid = command
+            _reap(proc, grace, pgid)
         except Exception:  # noqa: BLE001 — teardown must not raise; the log is the report
             # A reap that fails leaves a live subprocess nothing tracks any longer,
             # so the host's process table grows silently. Never fatal to teardown.
             log.warning('failed to reap the command for a stream verdict', exc_info=True)
+
+    def _take_command(self) -> tuple[subprocess.Popen[bytes], int | None] | None:
+        """The command and its process group, for the one caller that reaps them; None for any other."""
+        with self._lock:
+            if self._disposed:
+                return None
+            self._disposed = True
+        return None if self._proc is None else (self._proc, self._pgid)
 
 
 Chooser = Callable[[Stream], 'Process | None']
@@ -532,19 +538,21 @@ class Commands:
         with self._lock:
             self._live.pop(conn, None)
 
-    def stop(self, conn: socket.socket) -> None:
-        """End what is in flight on ``conn``: shut it down, and reap the command behind it.
+    def stop(self, conns: Sequence[socket.socket]) -> None:
+        """End what is in flight on ``conns``: shut each down, and reap the commands behind them.
 
-        The socket first, so a command reading it sees EOF, then the command
-        itself: reaping is what releases the thread parked waiting for it, since a
-        command the guest was keeping alive would otherwise hold that thread and
-        its slot for good.
+        The sockets first, so a command reading one sees EOF, then the commands
+        themselves: reaping is what releases the thread parked waiting for each,
+        since a command the guest was keeping alive would otherwise hold that
+        thread and its slot for good. The commands are terminated together and
+        share one ``grace``, so this takes ``grace`` however many there are.
         """
         with self._lock:
             self._stopping = True
-            verdict = self._live.pop(conn, None)
-        unblock(conn)
-        _dispose(verdict, self._grace)
+            verdicts = [self._live.pop(conn, None) for conn in conns]
+        for conn in conns:
+            unblock(conn)
+        _dispose_all(verdicts, self._grace)
 
 
 # --------------------------------------------------------------------------- #
@@ -660,6 +668,19 @@ def _dispose(verdict: Process | None, grace: float) -> None:
             verdict.dispose(grace)
         except Exception:  # noqa: BLE001 — teardown must not raise; the log is the report
             log.warning('failed to dispose a stream verdict', exc_info=True)
+
+
+def _dispose_all(verdicts: Sequence[Process | None], grace: float) -> None:
+    """Release whatever the verdicts were holding, their commands sharing one ``grace``. Idempotent, never raises."""
+    commands = []
+    for verdict in verdicts:
+        command = None if verdict is None else verdict._take_command()  # noqa: SLF001 — this module's own
+        if command is not None:
+            commands.append(command)
+    try:
+        _reap_all(commands, grace)
+    except Exception:  # noqa: BLE001 — teardown must not raise; the log is the report
+        log.warning('failed to reap the commands for %d stream verdicts', len(commands), exc_info=True)
 
 
 def _readable(sock_or_fd: socket.socket | int, timeout: float) -> bool:
@@ -837,7 +858,16 @@ def _wait_exited(proc: subprocess.Popen[bytes], grace: float) -> None:
 
 
 def _reap(proc: subprocess.Popen[bytes], grace: float, pgid: int | None = None) -> None:
+    """:func:`_reap_all` for one command."""
+    _reap_all([(proc, pgid)], grace)
+
+
+def _reap_all(commands: Sequence[tuple[subprocess.Popen[bytes], int | None]], grace: float) -> None:
     """Terminate, then kill, then wait — never leave a child of the host running.
+
+    ``commands`` are each a command and its process group. All are terminated
+    before any is waited for, and ``grace`` is one wait for them together: ending a
+    launch takes ``grace``, not ``grace`` for each command a guest left running.
 
     Signals the process *group*, not the process: a command that leaves a background
     child behind otherwise strands it, and — because that child inherited the guest's
@@ -857,23 +887,26 @@ def _reap(proc: subprocess.Popen[bytes], grace: float, pgid: int | None = None) 
     """
     # Signalling the group is only safe while we still hold the leader's pid: if
     # something already waited this Popen the pid may have been recycled.
-    if proc.returncode is None:
-        if not _exited(proc):
+    for proc, pgid in commands:
+        if proc.returncode is None and not _exited(proc):
             _signal_group(proc, pgid, signal.SIGTERM)
-            _wait_exited(proc, grace)
+    deadline = time.monotonic() + grace
+    for proc, _ in commands:
+        _wait_exited(proc, max(0.0, deadline - time.monotonic()))
+    for proc, pgid in commands:
         if proc.returncode is None:
             # Either exited and not yet reaped, or still running past `grace`. Either
             # way an unreaped zombie pins the pid, so the group id is still valid.
             # The re-check matters because `_exited`'s last-resort tier reaps.
             _signal_group(proc, pgid, signal.SIGKILL)
-    try:
-        proc.wait()
-    except Exception:  # noqa: BLE001 — teardown must not raise; the log is the report
-        # The pid stays unreaped, so it lingers as a zombie for the controller's life.
-        log.warning('failed to wait on pid %d after signalling it', proc.pid, exc_info=True)
-    # stderr too: `check_stderr` refuses PIPE, but a chooser may build its own
-    # Popen, and an unclosed read end leaks until the Popen is collected.
-    for pipe in (proc.stdin, proc.stdout, proc.stderr):
-        if pipe is not None:
-            with contextlib.suppress(OSError, ValueError):
-                pipe.close()
+        try:
+            proc.wait()
+        except Exception:  # noqa: BLE001 — teardown must not raise; the log is the report
+            # The pid stays unreaped, so it lingers as a zombie for the controller's life.
+            log.warning('failed to wait on pid %d after signalling it', proc.pid, exc_info=True)
+        # stderr too: `check_stderr` refuses PIPE, but a chooser may build its own
+        # Popen, and an unclosed read end leaks until the Popen is collected.
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    pipe.close()

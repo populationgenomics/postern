@@ -150,10 +150,11 @@ def test_a_verdict_refused_as_the_launch_ends_is_reaped_outside_the_bookkeeping_
     # Reaping waits up to grace, and the lock is what every other connection's thread and the launch's end take.
     commands = _stdio.Commands(lambda _stream: None, hatch='r', token=b'', grace=0.5)
     locked: list[bool] = []
-    monkeypatch.setattr(_stdio, '_dispose', lambda _verdict, _grace: locked.append(commands._lock.locked()))
+    for reaper in ('_dispose', '_dispose_all'):
+        monkeypatch.setattr(_stdio, reaper, lambda _verdicts, _grace: locked.append(commands._lock.locked()))
     ours, theirs = socket.socketpair()
     with ours, theirs:
-        commands.stop(ours)
+        commands.stop([ours])
         with pytest.raises(ConnectionAbortedError, match='the launch has ended'):
             commands._track(ours, None)
     assert locked == [False, False]
@@ -208,6 +209,34 @@ def test_ending_the_launch_tears_down_an_in_flight_splice(heartbeat: pathlib.Pat
         # connection's hang-up does. close() waits for it and for the connection's thread.
         assert not _launch_threads('c')
         assert _wait_until(lambda: not _beating(heartbeat)), 'ending the launch left a subprocess running'
+
+
+_IGNORES_SIGTERM = [
+    sys.executable,
+    '-c',
+    'import signal, sys, time\n'
+    'signal.signal(signal.SIGTERM, signal.SIG_IGN)\n'
+    'sys.stdout.write("up\\n")\n'
+    'sys.stdout.flush()\n'
+    'time.sleep(300)\n',
+]
+
+
+def test_ending_the_launch_gives_its_commands_one_grace_between_them(serve) -> None:
+    """The guest decides how many commands run, so ending a launch must not wait ``grace`` for each."""
+    hatch = serve(to_stdio(_IGNORES_SIGTERM, max_conns=4, grace=1.0), name='p')
+    with contextlib.ExitStack() as conns:
+        for _ in range(4):
+            conn = conns.enter_context(socket.socket(socket.AF_UNIX))
+            conn.settimeout(25.0)
+            conn.connect(hatch.socket_path)
+            assert conn.recv(3) == b'up\n', 'the command never came to ignore SIGTERM'
+        began = time.monotonic()
+        hatch.close()
+        elapsed = time.monotonic() - began
+    assert not _launch_threads('p')
+    assert elapsed >= 1.0, f'the commands were not given their grace: ended in {elapsed:.2f} s'
+    assert elapsed < 3.0, f'four commands at a grace of 1 s took {elapsed:.2f} s to end'
 
 
 @pytest.mark.skipif(
