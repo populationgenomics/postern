@@ -413,7 +413,10 @@ commands behind them (`SIGTERM`, then `SIGKILL` after `grace` seconds), and wait
 up to 5 seconds for the launch's threads to finish. A thread that outlives the
 wait is logged at `WARNING` and left to finish. So a closed launch has nothing of
 its own still running unless that warning says so, and a controller that has
-closed its launches has no postern thread left serving one. The threads are
+closed its launches has no postern thread left serving one. The waits add up,
+one hatch after another: a close can take `grace` for each command still
+running and 5 seconds for the threads of each socket hatch, and 5 seconds for
+each gRPC hatch. The threads are
 daemons, so a launch that is never closed does not keep the interpreter from
 exiting. `handle` need not
 watch for the launch ending; a `handle` that closes its own launch is not waited

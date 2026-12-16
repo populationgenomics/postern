@@ -547,6 +547,9 @@ class Process:
         a call while another is closing waits until that one has stopped the run
         and returns. Releasing the hatches is the first call's, which waits a
         bounded time for their threads, and one of those may be the second caller.
+        The bounds add up, one hatch after another: up to 5 seconds for a gRPC
+        hatch's servicer methods, and for a socket hatch up to ``grace`` for each
+        command still running and then up to 5 seconds for its threads.
         """
         with self._lock:
             first = not self._closing
