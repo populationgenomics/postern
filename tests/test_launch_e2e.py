@@ -45,13 +45,14 @@ def proc_fallback_launcher(tmp_path_factory: pytest.TempPathFactory) -> str:
 
 
 @pytest.fixture
-def reachable_init() -> Iterator[str]:
-    """A copy of the init that a bwrap at another uid can reach: pytest's temp root is 0700."""
+def reachable_init(monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
+    """The init every launch here uses, where a bwrap at another uid can reach it: pytest's temp root is 0700."""
     directory = pathlib.Path(tempfile.mkdtemp())
     try:
         directory.chmod(0o755)
         init = directory / 'postern-init'
         shutil.copy(_sandbox._PACKAGED_INIT, init)
+        monkeypatch.setattr(_sandbox, '_PACKAGED_INIT', init)
         yield str(init)
     finally:
         shutil.rmtree(directory)
@@ -198,9 +199,9 @@ def test_a_launch_from_a_controller_with_no_stdio_still_wires_the_guest(tmp_path
 
 
 @requires_root
-def test_host_uid_runs_bwrap_at_that_uid_with_no_groups(reachable_init):
-    sandbox = Sandbox(SandboxProfile(host_uid=65534, host_gid=65533, init=reachable_init))
-    with sandbox.start_bash('sleep 30') as process:
+@pytest.mark.usefixtures('reachable_init')
+def test_host_uid_runs_bwrap_at_that_uid_with_no_groups():
+    with Sandbox(SandboxProfile(host_uid=65534, host_gid=65533)) as sandbox, sandbox.start_bash('sleep 30') as process:
         status = dict(
             line.split(':', 1) for line in pathlib.Path(f'/proc/{process.pid}/status').read_text().splitlines()
         )
@@ -214,12 +215,13 @@ def test_a_launch_runs_no_atfork_handler(child_prelude, reachable_init, host_uid
     # A handler that aborts the child of any real fork, as gRPC's can. Popen forks
     # for real when asked for a uid drop; posix_spawn never runs the handler.
     script = child_prelude + (
-        'import ctypes, json, os\n'
-        'from postern import Sandbox, SandboxProfile\n'
+        'import ctypes, json, os, pathlib\n'
+        'from postern import Sandbox, SandboxProfile, _sandbox\n'
+        f'_sandbox._PACKAGED_INIT = pathlib.Path({reachable_init!r})\n'
         'libc = ctypes.CDLL(None)\n'
         'libc.__register_atfork.argtypes = [ctypes.c_void_p] * 4\n'
         'libc.__register_atfork(None, None, ctypes.cast(libc.abort, ctypes.c_void_p), None)\n'
-        f'result = Sandbox(SandboxProfile(host_uid={host_uid!r}, init={reachable_init!r})).run(["true"])\n'
+        f'result = Sandbox(SandboxProfile(host_uid={host_uid!r})).run(["true"])\n'
         'pid = os.fork()\n'
         'if pid == 0:\n'
         '    os._exit(0)\n'

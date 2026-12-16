@@ -4,9 +4,9 @@
 hardened profile: an empty network namespace, a surgical read-only view of the
 base system directories plus one writable workspace, `--cap-drop ALL`,
 `--new-session` and a seccomp denylist. Every entrypoint runs under the guest's
-init, PID 1 of its namespace: the static C init the Linux wheel carries (or the
-one ``SandboxProfile.init`` names), which adds the ``RLIMIT_NPROC`` fork-bomb
-backstop and reaps the guest's orphans. The guest's only channels to the outside are
+init, PID 1 of its namespace: the static C init installed with postern, which
+adds the ``RLIMIT_NPROC`` fork-bomb backstop and reaps the guest's orphans. The
+guest's only channels to the outside are
 the `Hatch` sockets the caller binds in and the `postern.forward.PortForward`
 ports it serves from the host.
 
@@ -180,7 +180,9 @@ class IsolationError(RuntimeError):
     guest init or launcher, whose launcher fails before bwrap runs, or on a glibc
     whose ``posix_spawn`` forks; by a launch that could not hold the guest's
     init by pidfd, without which a stop could not be sure of reaching it; and by a
-    launch whose workspace or hatch socket would bind a cgroupfs in writable.
+    launch whose workspace would bind a cgroupfs in writable. Raised when a
+    :class:`Sandbox` is built, and by a launch, if the profile sets ``host_uid``
+    and the controller is not root, which alone can apply it.
     """
 
 
@@ -253,24 +255,15 @@ class SandboxProfile:
             hatch socket's dir, the rootfs, and the files postern binds from its
             own install (the packaged init, ``run_python``'s shim, a stream
             hatch's connector), which a ``0700`` home directory above a virtualenv
-            would hide — reachable by ``host_uid``. A controller that is not root
-            cannot drop and ignores it, but it must still be 1 to 4294967294, as
-            the gid it pairs with must be 0 to 4294967294.
+            would hide — reachable by ``host_uid``. Setting it always asks for
+            the drop, which sets the gid and clears the supplementary groups as
+            well, and only a root controller can do that: under any other, its
+            own uid included, building a :class:`Sandbox` from the profile
+            raises :class:`IsolationError`. It must be 1 to 4294967294, and the
+            gid it pairs with 0 to 4294967294.
         host_gid: The gid those processes have in the host's user namespace when
             ``host_uid`` is applied. ``None`` reuses ``guest_gid``, and ``None``
             for that too keeps the controller's gid.
-        init: Host path to a static guest init built by
-            ``python -m postern.build_init``, PID 1 of every run. ``None``
-            (default) uses the one the Linux wheel carries; a launch raises
-            :class:`IsolationError` when there is none (an editable install
-            before ``python -m postern.build_init --in-place``, or a non-Linux
-            install). :meth:`Sandbox.run` and :meth:`Sandbox.run_bash`
-            need no interpreter in the sandbox; :meth:`Sandbox.run_python` execs
-            ``python`` on the shim as the init's child. It is bound in read-only;
-            being static, it needs nothing from ``rootfs``. It is only ever
-            executed inside the sandbox, never on the host. Must be absolute.
-            :meth:`Sandbox.verify` refuses one built from a different postern
-            version.
     """
 
     workspace: pathlib.Path | None = None
@@ -288,7 +281,6 @@ class SandboxProfile:
     guest_gid: int | None = 65534
     host_uid: int | None = None
     host_gid: int | None = None
-    init: str | os.PathLike[str] | None = None
 
     @classmethod
     def with_venv(cls, venv: str | pathlib.Path, **kwargs: typing.Any) -> SandboxProfile:  # noqa: ANN401 — passthrough
@@ -336,14 +328,24 @@ def bwrap_credentials(profile: SandboxProfile, euid: int) -> list[str]:
         euid: The controller's effective uid; a drop is only possible from 0.
 
     Returns:
-        ``--uid``, and ``--gid`` when there is one, or ``[]`` for no drop. Empty
-        unless ``host_uid`` is set and ``euid`` is 0, because an unprivileged
-        bwrap must still be able to reach every bind source — the workspace *and
-        its parents*, the hatch socket's directory, the rootfs, the init — or the
-        launch fails with ``Permission denied``.
+        ``--uid``, and ``--gid`` when there is one, or ``[]`` for no drop, which
+        is the default: a bwrap at another uid must still be able to reach every
+        bind source — the workspace *and its parents*, the hatch socket's
+        directory, the rootfs, the init — or the launch fails with
+        ``Permission denied``.
+
+    Raises:
+        IsolationError: If ``host_uid`` is set and ``euid`` is not 0. Only root
+            can change uid, and bwrap at the controller's own uid, gid and groups
+            is not what the profile asks for.
     """
-    if euid != 0 or profile.host_uid is None:
+    if profile.host_uid is None:
         return []
+    if euid != 0:
+        raise IsolationError(
+            f'SandboxProfile.host_uid={profile.host_uid} needs a root controller to drop bwrap to it; '
+            f'this one runs at uid {euid}'
+        )
     flags = ['--uid', str(profile.host_uid)]
     gid = profile.host_gid if profile.host_gid is not None else profile.guest_gid
     if gid is not None:
@@ -753,8 +755,9 @@ def _spawn(
     Raises:
         IsolationError: If the init cannot be held by a pidfd, and so could not be
             reliably stopped; this install carries no launcher, or it cannot be
-            started or reports its own failure; glibc's ``posix_spawn`` forks; or,
-            with ``forwards``, bwrap neither starts the init nor fails in time.
+            started or reports its own failure; glibc's ``posix_spawn`` forks; the
+            profile sets ``host_uid`` and this process is not root; or, with
+            ``forwards``, bwrap neither starts the init nor fails in time.
         ChildProcessError: If something else in this process reaped bwrap.
         ConnectionError: If a forward's handler cannot be reached.
         OSError: If the info pipe or, with ``forwards``, the hold socket cannot be made.
@@ -1018,9 +1021,9 @@ def _check_host_ids(profile: SandboxProfile) -> None:
 def _launcher_path() -> str:
     """The packaged ``postern-launch``.
 
-    Never a configurable path, unlike the init: it runs on the host as the controller,
-    root included, so a path a deployer named would hand that to whoever could
-    replace the file.
+    Never a configurable path: it runs on the host as the controller, root
+    included, so a path a deployer named would hand that to whoever could replace
+    the file.
 
     Raises:
         IsolationError: If this install carries none.
@@ -1136,10 +1139,8 @@ class Sandbox:
             self._hatches = [typing.cast('Hatch', hatch)]
         self._check_hatches()
         self._forwards = _checked_forwards(forwards)
-        # Absolute, so the file bound in as PID 1 cannot depend on the controller's cwd.
-        if self._profile.init is not None and not os.path.isabs(self._profile.init):
-            raise ValueError(f'SandboxProfile.init must be an absolute path, got {os.fspath(self._profile.init)!r}')
         _check_host_ids(self._profile)
+        bwrap_credentials(self._profile, os.geteuid())  # for its raise: every launch would raise the same
         if self._profile.workspace is not None:
             self._workspace = pathlib.Path(self._profile.workspace)
             self._own_workspace = False
@@ -1188,7 +1189,9 @@ class Sandbox:
         env: dict[str, str] = {}
         for hatch in self._hatches:
             guest_path, env_var = _hatch_paths(hatch)
-            binds += ['--bind', hatch.socket_path, guest_path]
+            # Read-only: connect() writes nothing to the mount, and a guest whose kernel uid
+            # owns the socket could otherwise chmod or chown it.
+            binds += ['--ro-bind', hatch.socket_path, guest_path]
             env[env_var] = guest_path
         if any(_wants_connector(h) for h in self._hatches):
             binds += ['--ro-bind', _CONNECT_SRC, GUEST_CONNECT]
@@ -1292,41 +1295,42 @@ class Sandbox:
             raise
 
     def _refuse_writable_cgroupfs(self) -> None:
-        """Raise if the workspace or a hatch socket, the writable binds, would bind a cgroupfs in.
+        """Raise if the workspace, the guest's one writable bind, would bind a cgroupfs in.
 
         A cgroup namespace confines only where a process may be migrated. Every
         other cgroupfs write is gated by file ownership alone, which a guest whose
         kernel uid is root has over a root-owned hierarchy.
 
         Raises:
-            IsolationError: For such a bind, or if the mount table cannot be read
-                or a bind's source cannot be resolved.
+            IsolationError: For such a workspace, or if the mount table cannot be
+                read or the workspace cannot be resolved.
         """
         try:
             mounts = _mount_table(pathlib.Path(_MOUNTINFO).read_text(encoding='utf-8', errors='surrogateescape'))
         except (OSError, ValueError) as exc:
-            raise IsolationError(f'cannot read {_MOUNTINFO} to check the writable binds: {exc}') from exc
-        for source in (self._workspace, *(hatch.socket_path for hatch in self._hatches)):
-            try:
-                # strict: without it realpath returns what it could not resolve as written.
-                resolved = os.path.realpath(source, strict=True)
-            except OSError as exc:
-                raise IsolationError(f'cannot resolve {os.fspath(source)!r} to check it as a writable bind') from exc
-            point = _cgroupfs_bound_with(resolved, mounts)
-            if point is not None:
-                raise IsolationError(
-                    f'{os.fspath(source)!r} would bind the cgroupfs at {point!r} into the guest writable; '
-                    'a writable bind must not be on a cgroupfs or have one mounted beneath it'
-                )
+            raise IsolationError(f'cannot read {_MOUNTINFO} to check the workspace: {exc}') from exc
+        workspace = os.fspath(self._workspace)
+        try:
+            # strict: without it realpath returns what it could not resolve as written.
+            resolved = os.path.realpath(workspace, strict=True)
+        except OSError as exc:
+            raise IsolationError(f'cannot resolve the workspace {workspace!r} to check it') from exc
+        point = _cgroupfs_bound_with(resolved, mounts)
+        if point is not None:
+            raise IsolationError(
+                f'the workspace {workspace!r} would bind the cgroupfs at {point!r} into the guest writable; '
+                'it must not be on a cgroupfs or have one mounted beneath it'
+            )
 
     def _init_path(self) -> str:
-        """The host path of the guest init: the profile's, else the wheel's.
+        """The packaged guest init, bound in read-only as PID 1 of every run.
+
+        Never a configurable path: what the init takes in its argv and does with
+        ``--hold`` is postern's own contract with it, which changes with postern.
 
         Raises:
-            IsolationError: If the profile names none and this install carries none.
+            IsolationError: If this install carries none.
         """
-        if self._profile.init is not None:
-            return os.fspath(self._profile.init)
         if not _PACKAGED_INIT.is_file():
             raise IsolationError(
                 f'this postern install carries no guest init ({_PACKAGED_INIT} is missing), as an editable install or '
@@ -1549,11 +1553,8 @@ class Sandbox:
             )
         if self._forwards:
             _verify_listen(timeout)
-        # The init itself, inside the sandbox: it needs nothing from the rootfs (a
-        # rootfs need not carry Python), and the init is never executed on the host,
-        # which runs only postern's own launcher and bwrap. Running a deployer-supplied
-        # binary here, as the controller and with its environment, would hand anything
-        # that could swap that file the controller's privileges.
+        # The init itself, inside the sandbox, where every launch runs it and nowhere
+        # else: it needs nothing from the rootfs (a rootfs need not carry Python).
         result = self.run([_GUEST_INIT, '--version'], timeout=timeout)
         if not result.ok:
             raise IsolationError(f'sandbox failed to launch: {result.stderr.strip() or result.returncode}')
@@ -1561,7 +1562,7 @@ class Sandbox:
         if reported != postern.__version__:
             raise IsolationError(
                 f'guest init {self._init_path()} was built from postern {reported}, not {postern.__version__}; '
-                'rebuild it with `python -m postern.build_init`'
+                'rebuild it with `python -m postern.build_init --in-place`'
             )
 
     def close(self) -> None:

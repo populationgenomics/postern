@@ -10,6 +10,7 @@ Requires Linux + bubblewrap (skipped elsewhere); the git tests additionally need
 on the host, which the default profile binds read-only into the guest.
 """
 
+import errno
 import os
 import shutil
 import subprocess
@@ -85,6 +86,24 @@ def test_guest_has_no_network_but_still_reaches_the_stream_hatch():
     assert result.ok, result.stderr
     assert 'no-egress' in result.stdout
     assert 'EGRESS' not in result.stdout
+    assert 'STREAM ping from the guest' in result.stdout
+
+
+def test_the_guest_cannot_change_the_mode_of_a_hatch_socket_it_can_still_reach():
+    # The socket is the guest's by kernel uid unless bwrap drops to another, so only the read-only bind refuses this.
+    hatch = StreamHatch(splice_subprocess(['cat']), name='echo')
+    code = (
+        'import os\n'
+        'try:\n'
+        "    os.chmod(os.environ['POSTERN_HATCH_ECHO'], 0o600); print('CHANGED')\n"
+        'except OSError as exc:\n'
+        "    print('refused', exc.errno)\n" + _GUEST
+    )
+    with Sandbox(SandboxProfile(), hatch=hatch) as sandbox:
+        result = sandbox.run_python(code)
+    hatch.close()
+    assert result.ok, result.stderr
+    assert f'refused {errno.EROFS}' in result.stdout
     assert 'STREAM ping from the guest' in result.stdout
 
 

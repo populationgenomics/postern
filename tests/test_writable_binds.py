@@ -1,10 +1,9 @@
-"""A launch refuses a writable bind that would carry a cgroupfs into the guest.
+"""A launch refuses a workspace, the one writable bind, that would carry a cgroupfs into the guest.
 
 The mount-table parsing and the match are pure and run anywhere; the refusal
 itself sits on the launch path, so those tests need Linux + bubblewrap.
 """
 
-import contextlib
 import pathlib
 
 import pytest
@@ -21,19 +20,6 @@ _MOUNTINFO = (
     '40 28 0:35 / /mnt/with\\040space rw - tmpfs tmpfs rw\n'
     '41 28 0:36 / /mnt/v1/memory rw master:1 shared:2 - cgroup cgroup rw,memory\n'
 )
-
-
-class _FakeHatch:
-    def __init__(self, path):
-        self._path = path
-
-    @property
-    def socket_path(self):
-        return self._path
-
-    @contextlib.contextmanager
-    def accepting(self):
-        yield self
 
 
 @pytest.fixture
@@ -96,12 +82,11 @@ def test_cgroupfs_bound_with(source, carried):
     [
         lambda cgroupfs: Sandbox(SandboxProfile(workspace=cgroupfs)),
         lambda cgroupfs: Sandbox(SandboxProfile(workspace=cgroupfs.parent)),
-        lambda cgroupfs: Sandbox(hatch=_FakeHatch(str(cgroupfs / 'cgroup.procs'))),
         lambda cgroupfs: Sandbox(SandboxProfile(workspace=cgroupfs, cgroup_namespace=False)),
     ],
-    ids=['workspace-on-it', 'workspace-above-it', 'hatch-socket-on-it', 'whatever-the-cgroup-namespace'],
+    ids=['on-it', 'above-it', 'whatever-the-cgroup-namespace'],
 )
-def test_a_writable_bind_that_carries_a_cgroupfs_is_refused(cgroupfs, sandbox_on):
+def test_a_workspace_that_carries_a_cgroupfs_is_refused(cgroupfs, sandbox_on):
     with sandbox_on(cgroupfs) as sandbox, pytest.raises(IsolationError, match='cgroupfs'):
         sandbox.run(['true'])
 
@@ -117,7 +102,7 @@ def _loop(workspace):
 
 @needs_bwrap
 @pytest.mark.parametrize('spoil', [_remove, _loop], ids=['missing', 'symlink-loop'])
-def test_a_bind_source_that_cannot_be_resolved_fails_the_launch(tmp_path, spoil):
+def test_a_workspace_that_cannot_be_resolved_fails_the_launch(tmp_path, spoil):
     workspace = tmp_path / 'workspace'
     with Sandbox(SandboxProfile(workspace=workspace)) as sandbox:
         spoil(workspace)

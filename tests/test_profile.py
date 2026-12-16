@@ -2,7 +2,8 @@ import pathlib
 
 import pytest
 
-from postern._sandbox import Sandbox, SandboxProfile, build_base_argv, bwrap_credentials
+from postern import _sandbox
+from postern._sandbox import IsolationError, Sandbox, SandboxProfile, build_base_argv, bwrap_credentials
 
 
 def test_hardened_flags_present():
@@ -86,9 +87,17 @@ def test_bwrap_credentials_opt_in_when_root():
     assert creds == ['--uid', '100000']  # no gid to drop to
 
 
-def test_bwrap_credentials_ignored_when_not_root():
-    # Cannot setuid unless root; bwrap then runs at our (already non-root) uid.
-    assert bwrap_credentials(SandboxProfile(host_uid=65534), euid=1000) == []
+@pytest.mark.parametrize('host_uid', [65534, 1000], ids=['another-uid', 'its-own-uid'])
+def test_bwrap_credentials_refuse_a_drop_when_not_root(host_uid):
+    # The drop sets the gid and clears the groups too, which only root can do, even at its own uid.
+    with pytest.raises(IsolationError, match=f'host_uid={host_uid} needs a root controller'):
+        bwrap_credentials(SandboxProfile(host_uid=host_uid), euid=1000)
+
+
+def test_a_sandbox_whose_controller_cannot_apply_host_uid_is_refused_when_built(monkeypatch):
+    monkeypatch.setattr(_sandbox.os, 'geteuid', lambda: 1000)
+    with pytest.raises(IsolationError, match='this one runs at uid 1000'):
+        Sandbox(SandboxProfile(host_uid=65534))
 
 
 @pytest.mark.parametrize(

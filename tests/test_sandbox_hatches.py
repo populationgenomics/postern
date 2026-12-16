@@ -63,7 +63,7 @@ def test_unnamed_hatch_keeps_the_legacy_socket_and_env_var():
     sandbox = Sandbox(hatch=_FakeHatch())
     binds, env = sandbox._hatch_wiring()
     sandbox.close()
-    assert binds == ['--bind', '/tmp/postern-fake.sock', _GUEST_SOCK]  # noqa: S108
+    assert binds == ['--ro-bind', '/tmp/postern-fake.sock', _GUEST_SOCK]  # noqa: S108
     assert env == {'POSTERN_HATCH': _GUEST_SOCK}
 
 
@@ -148,5 +148,5 @@ def test_hatch_wiring_is_independent_of_the_entrypoint():
     sandbox = Sandbox(hatch=[_FakeNamedHatch('repo'), _FakeHatch()])
     binds, env = sandbox._hatch_wiring()
     sandbox.close()
-    assert binds[:3] == ['--bind', '/tmp/postern-repo.sock', guest_socket_path('repo')]  # noqa: S108
+    assert binds[:3] == ['--ro-bind', '/tmp/postern-repo.sock', guest_socket_path('repo')]  # noqa: S108
     assert set(env) == {'POSTERN_HATCH_REPO', 'POSTERN_HATCH'}

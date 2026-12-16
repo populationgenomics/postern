@@ -28,7 +28,10 @@ gates the host opens.
   a host file's owner. bwrap maps the first onto its own real uid, so the host
   uid is the uid bwrap runs as: the controller's own, unless a root controller
   sets `SandboxProfile(host_uid=...)` and the **launcher** drops bwrap to it.
-  `host_gid` is the gid such a drop gives.
+  `host_gid` is the gid such a drop gives. Setting `host_uid` always asks for the
+  drop, which also sets the gid and clears the supplementary groups, and only
+  root can do that: a profile that sets it raises under any other controller,
+  one whose own uid it names included.
 
 - **Sandbox** — the sealed wall. One bubblewrap-launched process with the
   hardened profile: empty network namespace (no egress), surgical read-only
@@ -111,8 +114,9 @@ gates the host opens.
   that it runs, which is how a launch with forwards learns that bwrap has set the
   sandbox up, and starts the work only once the host answers. The Linux wheels carry it, built by
   `setup.py` and stamped with the postern version `verify()` checks it against;
-  `SandboxProfile(init=...)` names one built with `python -m postern.build_init`
-  instead. With neither, a launch raises.
+  an editable install builds it with `python -m postern.build_init --in-place`.
+  Without it a launch raises. Never configurable: its argv contract is postern's
+  own and changes with postern.
 
 - **Launcher** (`postern-launch`, `_launch.c`) — the static program every bwrap
   is started through, with `posix_spawn` rather than `fork`, so no library's
