@@ -70,7 +70,7 @@
 #define EXIT_LISTEN 125
 /* The guest exited before its ports could be opened. */
 #define EXIT_GONE 3
-/* More than any profile forwards; bounds the SCM_RIGHTS buffer. */
+/* More than any sandbox has TCP socket hatches; bounds the SCM_RIGHTS buffer. */
 #define MAX_PORTS 64
 
 __attribute__((noreturn, format(printf, 1, 2))) static void die(const char *format, ...) {

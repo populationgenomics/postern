@@ -1,8 +1,8 @@
 """End-to-end sandbox tests — require Linux + bubblewrap, skipped elsewhere.
 
 These cover the sealed sandbox: no hatch is configured, so what is under test is
-the wall itself. The hatch paths are covered by ``test_hatch_e2e`` and
-``test_unix_e2e``.
+the wall itself. The hatch paths are covered by ``test_hatch_e2e``,
+``test_unix_e2e`` and ``test_tcp_e2e``.
 """
 
 import os

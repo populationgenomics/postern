@@ -376,7 +376,7 @@ class Process:
         self._terminated = False
         self._closing = False
         self._closed = False
-        self._released = threading.Event()
+        self._stopped = threading.Event()
         self._open: dict[int, Stream] = {}
         pipes: tuple[tuple[Stream, int | None], ...] = (('stdout', launch.stdout), ('stderr', launch.stderr))
         for name, fd in pipes:
@@ -544,13 +544,18 @@ class Process:
         A run still going is stopped gracefully: SIGTERM, and a kill if it outlives
         a short grace. Its remaining output is discarded meanwhile, so a command
         printing on its way out cannot stall on a full pipe. Safe from any thread:
-        a call while another is closing waits for that one to finish.
+        a call while another is closing waits until that one has stopped the run
+        and returns. Releasing the hatches is the first call's, which waits a
+        bounded time for their threads, and one of those may be the second caller.
+        The bounds add up, one hatch after another: up to 5 seconds for a gRPC
+        hatch's servicer methods, and for a socket hatch up to ``grace`` for the
+        commands still running, together, and then up to 5 seconds for its threads.
         """
         with self._lock:
             first = not self._closing
             self._closing = True
         if not first:
-            self._released.wait()
+            self._stopped.wait()
             return
         try:
             if self._launch.poll() is None:
@@ -567,24 +572,28 @@ class Process:
 
     def _release(self) -> None:
         try:
-            with self._lock:
-                self._closed = True
-                if self._escalation is not None:
-                    self._escalation.cancel()
-                self._launch.close_pipes()
-                self._open.clear()
-                # Normally a no-op, the run having ended. Not if bwrap died on its own
-                # with the init still running, or close() itself was interrupted.
-                self._launch.kill()
             try:
-                # Unlocked: killed, bwrap exits at once; reaped, it leaves no zombie.
-                self._launch.wait()
-            finally:
                 with self._lock:
-                    self._launch.close()
-                    self._resources.close()
+                    self._closed = True
+                    if self._escalation is not None:
+                        self._escalation.cancel()
+                    self._launch.close_pipes()
+                    self._open.clear()
+                    # Normally a no-op, the run having ended. Not if bwrap died on its own
+                    # with the init still running, or close() itself was interrupted.
+                    self._launch.kill()
+                try:
+                    # Unlocked: killed, bwrap exits at once; reaped, it leaves no zombie.
+                    self._launch.wait()
+                finally:
+                    with self._lock:
+                        self._launch.close()
+            finally:
+                self._stopped.set()
         finally:
-            self._released.set()
+            # Unlocked, and once the run is marked stopped: this waits for the hatches' threads, and one that
+            # calls terminate(), kill() or close() meanwhile must not wait for it in turn.
+            self._resources.close()
 
     def __enter__(self) -> typing.Self:
         return self

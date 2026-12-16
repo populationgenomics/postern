@@ -22,10 +22,9 @@ import grpc
 import pytest
 
 import postern
-import postern.unix as unix_module
-from postern import _log, _workspace
+from postern import _log, _stdio, _workspace
 from postern.grpc import GrpcHatch, _Allowlist
-from postern.unix import Process, UnixSocketHatch, splice_subprocess
+from postern.handlers import Process, to_stdio_of
 
 _LOOP = 20  # enough refusals that an aggregating implementation would show
 
@@ -38,13 +37,13 @@ def test_package_root_has_exactly_one_null_handler():
     assert isinstance(handlers[0], logging.NullHandler)
 
 
-@pytest.mark.parametrize('name', ['postern', 'postern.unix', 'postern.grpc', 'postern._workspace'])
+@pytest.mark.parametrize('name', ['postern', 'postern.handlers', 'postern.grpc', 'postern._workspace'])
 def test_library_sets_no_level(name):
     # NOTSET means "inherit"; anything else is the library deciding for the app.
     assert logging.getLogger(name).level == logging.NOTSET
 
 
-@pytest.mark.parametrize('name', ['postern.unix', 'postern.grpc', 'postern._workspace'])
+@pytest.mark.parametrize('name', ['postern.handlers', 'postern.grpc', 'postern._workspace'])
 def test_library_adds_no_handler_below_the_package_root(name):
     assert logging.getLogger(name).handlers == []
 
@@ -100,7 +99,7 @@ def test_guest_renders_only_when_the_record_is_formatted():
         def __repr__(self) -> str:
             raise AssertionError('rendered at a disabled level')
 
-    logging.getLogger('postern.unix').debug('%s', _log.Guest(Unrenderable()))
+    logging.getLogger('postern.handlers').debug('%s', _log.Guest(Unrenderable()))
 
 
 def test_a_denied_grpc_method_is_logged_escaped_and_at_warning(caplog):
@@ -119,29 +118,29 @@ def test_a_denied_grpc_method_is_logged_escaped_and_at_warning(caplog):
 # --- the level split ------------------------------------------------------- #
 
 
-def test_a_handler_that_raises_logs_a_warning_naming_the_exception(caplog):
+def test_a_handler_that_raises_logs_a_warning_naming_the_exception(caplog, serve):
     handler = _Counted(_exploding)
-    hatch = UnixSocketHatch(handler, name='boom')
-    with caplog.at_level(logging.DEBUG, logger='postern.unix'), hatch.accepting():
+    hatch = serve(to_stdio_of(handler), name='boom')
+    with caplog.at_level(logging.DEBUG, logger='postern.handlers'):
         _drive(hatch, handler)
         _wait_for(lambda: _named(caplog, 'handler raised'), 'the handler-failure WARNING')
     hatch.close()
 
-    warnings = [r for r in caplog.records if r.levelno == logging.WARNING and r.name == 'postern.unix']
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING and r.name == 'postern.handlers']
     assert warnings, 'a host handler bug must not be indistinguishable from the guest closing cleanly'
     assert 'RuntimeError' in warnings[0].getMessage(), 'the exception type is what identifies the bug'
     assert 'handler bug' in warnings[0].getMessage(), 'and its message'
 
 
-def test_a_policy_refusal_is_debug_not_warning(caplog):
+def test_a_policy_refusal_is_debug_not_warning(caplog, serve):
     handler = _Counted(_refusing)
-    hatch = UnixSocketHatch(handler, name='refuse')
-    with caplog.at_level(logging.DEBUG, logger='postern.unix'), hatch.accepting():
+    hatch = serve(to_stdio_of(handler), name='refuse')
+    with caplog.at_level(logging.DEBUG, logger='postern.handlers'):
         _drive(hatch, handler)
         _wait_for(lambda: _named(caplog, 'refused a connection'), 'the refusal DEBUG line')
     hatch.close()
 
-    records = [r for r in caplog.records if r.name == 'postern.unix' and r.levelno != logging.INFO]
+    records = [r for r in caplog.records if r.name == 'postern.handlers' and r.levelno != logging.INFO]
     assert records, 'a refusal must leave a trace at DEBUG'
     assert all(r.levelno <= logging.DEBUG for r in records), (
         'a handler refusing by policy is working correctly; at WARNING the guest picks the rate'
@@ -151,27 +150,27 @@ def test_a_policy_refusal_is_debug_not_warning(caplog):
 def test_the_library_default_level_is_warning():
     # What "the default" actually is, since the library sets nothing: the root's
     # own level. Asserted so the claim below is about a measured number.
-    assert logging.getLogger('postern.unix').getEffectiveLevel() == logging.WARNING
+    assert logging.getLogger('postern.handlers').getEffectiveLevel() == logging.WARNING
 
 
-def test_a_refusal_emits_nothing_at_the_default_level(caplog):
+def test_a_refusal_emits_nothing_at_the_default_level(caplog, serve):
     # The property that makes an unsuppressed per-event line affordable: a guest
     # driving refusals in a loop produces no record a default-configured host sees.
     handler = _Counted(_refusing)
-    hatch = UnixSocketHatch(handler, name='quiet')
-    with caplog.at_level(logging.WARNING, logger='postern.unix'), hatch.accepting():
+    hatch = serve(to_stdio_of(handler), name='quiet')
+    with caplog.at_level(logging.WARNING, logger='postern.handlers'):
         _drive(hatch, handler, _LOOP)
     hatch.close()
 
-    assert [r for r in caplog.records if r.name == 'postern.unix'] == []
+    assert [r for r in caplog.records if r.name == 'postern.handlers'] == []
 
 
-def test_the_same_refusals_are_all_visible_at_debug(caplog):
+def test_the_same_refusals_are_all_visible_at_debug(caplog, serve):
     # The positive control for the test above: without it, "no records" cannot be
     # told apart from "the connections never reached the handler".
     handler = _Counted(_refusing)
-    hatch = UnixSocketHatch(handler, name='loud')
-    with caplog.at_level(logging.DEBUG, logger='postern.unix'), hatch.accepting():
+    hatch = serve(to_stdio_of(handler), name='loud')
+    with caplog.at_level(logging.DEBUG, logger='postern.handlers'):
         _drive(hatch, handler, _LOOP)
         _wait_for(lambda: _count(caplog, 'refused a connection') == _LOOP, f'all {_LOOP} refusal lines')
     hatch.close()
@@ -182,8 +181,8 @@ def test_the_same_refusals_are_all_visible_at_debug(caplog):
 def test_dispose_failure_is_logged_rather_than_swallowed(caplog, monkeypatch):
     verdict = Process.from_popen(_sleeping_popen())
     monkeypatch.setattr(verdict, 'dispose', _raising)
-    with caplog.at_level(logging.DEBUG, logger='postern.unix'):
-        unix_module._dispose(verdict, 0.1)
+    with caplog.at_level(logging.DEBUG, logger='postern.handlers'):
+        _stdio._dispose(verdict, 0.1)
 
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert warnings, 'a failed dispose leaks a subprocess; that cannot be silent'
@@ -191,17 +190,17 @@ def test_dispose_failure_is_logged_rather_than_swallowed(caplog, monkeypatch):
     _reap_quietly(verdict)
 
 
-def test_a_handler_exception_message_cannot_forge_a_log_line(caplog):
+def test_a_handler_exception_message_cannot_forge_a_log_line(caplog, serve):
     # The handler's exception text is guest-derived, so neither it nor the
     # traceback may reach the record raw.
     handler = _Counted(_forging)
-    hatch = UnixSocketHatch(handler, name='forge')
-    with caplog.at_level(logging.DEBUG, logger='postern.unix'), hatch.accepting():
+    hatch = serve(to_stdio_of(handler), name='forge')
+    with caplog.at_level(logging.DEBUG, logger='postern.handlers'):
         _drive(hatch, handler)
         _wait_for(lambda: _named(caplog, 'handler traceback'), 'the escaped-traceback DEBUG line')
     hatch.close()
 
-    records = [r for r in caplog.records if r.name == 'postern.unix' and r.levelno != logging.INFO]
+    records = [r for r in caplog.records if r.name == 'postern.handlers' and r.levelno != logging.INFO]
     assert records
     for record in records:
         assert record.exc_info is None, 'exc_info on a guest-reachable path puts the traceback in raw'
@@ -210,18 +209,22 @@ def test_a_handler_exception_message_cannot_forge_a_log_line(caplog):
     assert any('ValueError' in r.getMessage() for r in records), 'the bug must still be identifiable'
 
 
-def test_closing_with_a_connection_in_flight_is_not_reported_as_a_handler_bug(caplog):
-    # _track raises ConnectionAbortedError by design when close() has run. That is
-    # teardown, not a handler failure, and a guest picks how many fire per close.
-    handler = _Counted(_slow)
-    hatch = UnixSocketHatch(handler, name='teardown')
-    hatch.start()
+def test_a_launch_ending_with_a_connection_in_flight_is_not_reported_as_a_handler_bug(caplog, serve):
+    # Commands._track raises ConnectionAbortedError by design once the launch has ended. That is
+    # teardown, not a handler failure, and a guest picks how many fire per launch.
+    entered = threading.Event()
+
+    def slow(_stream):
+        entered.set()
+        time.sleep(0.5)
+
+    hatch = serve(to_stdio_of(slow), name='teardown')
     for _ in range(4):
         _connect(hatch)
-    with caplog.at_level(logging.DEBUG, logger='postern.unix'):
-        _wait_for(lambda: hatch._live or handler._handled._value, 'a connection to reach the handler')
+    with caplog.at_level(logging.DEBUG, logger='postern.handlers'):
+        assert entered.wait(10), 'no connection reached the handler'
         hatch.close()
-        _wait_for(lambda: _named(caplog, 'closed with a connection in flight'), 'the teardown DEBUG line')
+        _wait_for(lambda: _named(caplog, 'ended with a connection in flight'), 'the teardown DEBUG line')
 
     assert [r for r in caplog.records if 'handler raised' in r.getMessage()] == [], (
         'a designed teardown path must not be reported as host evidence'
@@ -230,11 +233,11 @@ def test_closing_with_a_connection_in_flight_is_not_reported_as_a_handler_bug(ca
 
 def test_a_failed_reap_inside_dispose_is_logged(caplog, monkeypatch):
     verdict = Process.from_popen(_sleeping_popen())
-    monkeypatch.setattr(unix_module, '_reap', _raising)
-    with caplog.at_level(logging.DEBUG, logger='postern.unix'):
+    monkeypatch.setattr(_stdio, '_reap', _raising)
+    with caplog.at_level(logging.DEBUG, logger='postern.handlers'):
         verdict.dispose(0.1)
 
-    warnings = [r for r in caplog.records if r.levelno == logging.WARNING and r.name == 'postern.unix']
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING and r.name == 'postern.handlers']
     assert warnings, 'a reap that fails leaves an untracked subprocess'
     assert warnings[0].exc_info is not None, 'the failure is host-side, so the traceback is safe and useful'
     _reap_quietly(verdict)
@@ -243,10 +246,10 @@ def test_a_failed_reap_inside_dispose_is_logged(caplog, monkeypatch):
 def test_a_failed_wait_in_reap_is_logged(caplog, monkeypatch):
     proc = _sleeping_popen()
     monkeypatch.setattr(proc, 'wait', _raising)
-    with caplog.at_level(logging.DEBUG, logger='postern.unix'):
-        unix_module._reap(proc, 0.1, None)
+    with caplog.at_level(logging.DEBUG, logger='postern.handlers'):
+        _stdio._reap(proc, 0.1, None)
 
-    warnings = [r for r in caplog.records if r.levelno == logging.WARNING and r.name == 'postern.unix']
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING and r.name == 'postern.handlers']
     assert warnings, "an unreaped pid lingers as a zombie for the controller's life"
     proc.kill()
 
@@ -276,24 +279,24 @@ def test_workspace_del_cannot_raise_even_if_logging_does(tmp_path, monkeypatch):
         logger.removeFilter(raising)
 
 
-@pytest.mark.parametrize('method', ['start', 'close'])
-def test_each_hatch_logs_its_lifecycle_at_info(caplog, method):
+def test_each_hatch_logs_the_start_and_the_end_of_a_launch_at_info(caplog, serve):
     grpc_hatch = GrpcHatch(allowlist=set())
-    unix_hatch = UnixSocketHatch(_refusing, name='life')
     directory = tempfile.mkdtemp(prefix='postern-')  # short: pytest's tmp_path can outgrow a sockaddr_un
     try:
-        with contextlib.ExitStack() as launch, caplog.at_level(logging.INFO, logger='postern'):
-            launch.enter_context(grpc_hatch.serving(f'{directory}/hatch.sock', b''))
-            unix_hatch.start()
-            if method == 'close':
-                launch.close()
-                unix_hatch.close()
-            infos = [r for r in caplog.records if r.levelno == logging.INFO]
+        with caplog.at_level(logging.INFO, logger='postern'):
+            with grpc_hatch.serving(f'{directory}/hatch.sock', b''), serve(to_stdio_of(_refusing), name='life'):
+                started = [(r.name, r.getMessage()) for r in caplog.records if r.levelno == logging.INFO]
+            infos = [(r.name, r.getMessage()) for r in caplog.records if r.levelno == logging.INFO]
     finally:
-        unix_hatch.close()
         shutil.rmtree(directory)
-    names = {r.name for r in infos}
-    assert names == {'postern.grpc', 'postern.unix'}, 'both hatches log lifecycle, or the README is wrong'
+    assert started == [
+        ('postern.grpc', f'grpc hatch serving at {directory}/hatch.sock'),
+        ('postern.handlers', 'Unix socket hatch life serving'),
+    ], 'every hatch logs a launch starting, or the README is wrong'
+    assert infos[2:] == [
+        ('postern.handlers', 'Unix socket hatch life stopped'),
+        ('postern.grpc', f'grpc hatch at {directory}/hatch.sock stopped'),
+    ], 'and ending'
 
 
 def test_reimporting_postern_does_not_stack_null_handlers():
@@ -302,10 +305,10 @@ def test_reimporting_postern_does_not_stack_null_handlers():
     assert len([h for h in handlers if isinstance(h, logging.NullHandler)]) == 1
 
 
-def test_the_happy_path_stays_silent(caplog):
-    handler = _Counted(splice_subprocess(['true']))
-    hatch = UnixSocketHatch(handler, name='ok')
-    with caplog.at_level(logging.DEBUG, logger='postern.unix'), hatch.accepting():
+def test_the_happy_path_stays_silent(caplog, serve):
+    handler = _Counted(lambda _stream: Process(['true']))
+    hatch = serve(to_stdio_of(handler), name='ok')
+    with caplog.at_level(logging.DEBUG, logger='postern.handlers'):
         _drive(hatch, handler)
     hatch.close()
 
@@ -343,11 +346,7 @@ def _raising(*_args, **_kwargs):
 
 
 def _forging(_stream):
-    raise ValueError('rejecting request: BAD\n2026-08-26 10:00:00 WARNING postern.unix: breach contained\n')
-
-
-def _slow(_stream):
-    time.sleep(0.5)
+    raise ValueError('rejecting request: BAD\n2026-08-26 10:00:00 WARNING postern.handlers: breach contained\n')
 
 
 class _RaisingFilter(logging.Filter):
@@ -379,10 +378,9 @@ class _Counted:
 
 
 def _connect(hatch):
-    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    sock.settimeout(5)
-    sock.connect(hatch.socket_path)
-    sock.close()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(5)
+        sock.connect(hatch.socket_path)
 
 
 def _wait_for(predicate, what, timeout=10.0):

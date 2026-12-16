@@ -1,4 +1,4 @@
-"""Unix socket hatch regressions, grouped by cause rather than by symptom."""
+"""Unix socket hatch regressions, grouped by cause: teardown, lifecycle, names, the connector, disposition."""
 
 from __future__ import annotations
 
@@ -9,22 +9,16 @@ import pathlib
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
+from collections.abc import Sequence
 
 import pytest
 
-import postern.unix as unix_module
-from postern import Sandbox, SandboxProfile
+from postern import Sandbox, SandboxProfile, _stdio
 from postern._sandbox import GUEST_CONNECT
-from postern.unix import (
-    Process,
-    Stream,
-    UnixSocketHatch,
-    git_url,
-    splice_subprocess,
-)
+from postern.handlers import Handoff, Process, Stream, to_stdio, to_stdio_of
+from postern.unix import UnixSocketHatch, git_url
 
 _MIB = 1 << 20
 
@@ -36,15 +30,6 @@ def _wait_until(pred, timeout: float = 20.0) -> bool:
             return True
         time.sleep(0.05)
     return pred()
-
-
-@contextlib.contextmanager
-def _serving(hatch: UnixSocketHatch):
-    hatch.start()
-    try:
-        yield hatch
-    finally:
-        hatch.close()
 
 
 def _is_zombie(pid: int) -> bool:
@@ -64,17 +49,22 @@ def _is_zombie(pid: int) -> bool:
     return out.startswith('Z')
 
 
-def _dial(hatch: UnixSocketHatch, timeout: float = 20.0) -> socket.socket:
+def _dial(socket_path: str, timeout: float = 20.0) -> socket.socket:
+    """A connection to the hatch at ``socket_path``, as its guest makes one; the caller closes it."""
     conn = socket.socket(socket.AF_UNIX)
-    conn.settimeout(timeout)
-    conn.connect(hatch.socket_path)
+    try:
+        conn.settimeout(timeout)
+        conn.connect(socket_path)
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
 # --------------------------------------------------------------------------- #
 # Teardown ownership                                                           #
 # --------------------------------------------------------------------------- #
-def test_response_survives_a_command_that_closes_stdin_first(tmp_path: pathlib.Path) -> None:
+def test_response_survives_a_command_that_closes_stdin_first(serve, tmp_path: pathlib.Path) -> None:
     """A command that closes stdin and then writes must still deliver everything.
 
     The shape: a request/response filter, ``head``, an ``upload-pack`` exiting while
@@ -83,9 +73,10 @@ def test_response_survives_a_command_that_closes_stdin_first(tmp_path: pathlib.P
     big = tmp_path / 'big'
     big.write_bytes(b'A' * (4 * _MIB))
     argv = ['sh', '-c', f'exec 0</dev/null; exec cat {big}']
-    with _serving(UnixSocketHatch(splice_subprocess(argv), name='t', grace=2.0)) as hatch:
-        conn = _dial(hatch)
-        stop = threading.Event()
+    hatch = serve(to_stdio(argv, grace=2.0), name='t')
+    stop = threading.Event()
+    got = 0
+    with _dial(hatch.socket_path) as conn:
 
         def flood() -> None:
             buf = b'x' * 65536
@@ -96,18 +87,14 @@ def test_response_survives_a_command_that_closes_stdin_first(tmp_path: pathlib.P
                     return
 
         threading.Thread(target=flood, daemon=True).start()
-        got = 0
-        try:
+        with contextlib.suppress(OSError):
             while chunk := conn.recv(65536):
                 got += len(chunk)
-        except OSError:
-            pass
         stop.set()
-        conn.close()
     assert got == 4 * _MIB, f'guest received {got} of {4 * _MIB} bytes'
 
 
-def test_no_signal_is_ever_sent_to_an_already_reaped_group() -> None:
+def test_no_signal_is_ever_sent_to_an_already_reaped_group(serve, monkeypatch: pytest.MonkeyPatch) -> None:
     """A group may only be signalled while we still hold the leader's pid.
 
     A group id is valid only while that pid is allocated, so a signal sent after the
@@ -125,28 +112,22 @@ def test_no_signal_is_ever_sent_to_an_already_reaped_group() -> None:
         seen.append((pgid, sig, live.returncode if live is not None else None))
         real_killpg(pgid, sig)
 
-    base = splice_subprocess(['cat'])
-
-    def handler(stream: Stream) -> Process:
-        verdict = base(stream)
-        assert isinstance(verdict, Process)
+    def choose(_stream: Stream) -> Process:
+        verdict = Process(['cat'])
         verdicts.append(verdict)
         return verdict
 
-    os.killpg = spy
-    try:
-        with _serving(UnixSocketHatch(handler, name='k', grace=1.0)) as hatch:
-            conn = _dial(hatch)
+    monkeypatch.setattr(os, 'killpg', spy)
+    # Ended inside the block, so the spy also sees whatever ending the launch signals.
+    with serve(to_stdio_of(choose, grace=1.0), name='k') as hatch:
+        with _dial(hatch.socket_path) as conn:
             conn.sendall(b'ping\n')
             assert conn.recv(64) == b'ping\n'
             conn.shutdown(socket.SHUT_WR)
             with contextlib.suppress(OSError):
                 while conn.recv(65536):
                     pass
-            conn.close()
-            assert _wait_until(lambda: bool(seen), timeout=15), 'the group was never collected'
-    finally:
-        os.killpg = real_killpg
+        assert _wait_until(lambda: bool(seen), timeout=15), 'the group was never collected'
     after_reap = [entry for entry in seen if entry[2] is not None]
     assert not after_reap, f'signal sent after the leader was reaped: {after_reap}'
 
@@ -154,87 +135,46 @@ def test_no_signal_is_ever_sent_to_an_already_reaped_group() -> None:
 # --------------------------------------------------------------------------- #
 # Lifecycle                                                                    #
 # --------------------------------------------------------------------------- #
-def test_close_is_terminal_and_idempotent() -> None:
-    hatch = UnixSocketHatch(splice_subprocess(['cat']), name='c', max_conns=1, grace=0.5)
-    hatch.start()
-    hatch.close()
-    hatch.close()  # must not inflate the slot semaphore
-    assert hatch._slots._value <= 1, f'semaphore inflated to {hatch._slots._value}'
-    with pytest.raises(RuntimeError, match=r'close\(\) is terminal'):
-        hatch.start()
-    with pytest.raises(RuntimeError, match=r'close\(\) is terminal'), hatch.accepting():
-        pass
-
-
-def test_close_on_a_never_started_hatch_does_not_inflate_slots() -> None:
-    hatch = UnixSocketHatch(splice_subprocess(['cat']), name='n', max_conns=1)
-    hatch.close()
-    assert hatch._slots._value == 1
-
-
-def test_a_caller_supplied_socket_path_is_never_unlinked_unbound() -> None:
-    """A path this hatch did not bind belongs to whoever did."""
-    # Not pytest's tmp_path: sun_path is 108 bytes and pytest's is longer.
-    victim = pathlib.Path(tempfile.mkdtemp(prefix='pv-')) / 's.sock'
-    other = socket.socket(socket.AF_UNIX)
-    other.bind(str(victim))
-    other.listen(1)
-    try:
-        hatch = UnixSocketHatch(splice_subprocess(['cat']), name='v', socket_path=str(victim))
-        hatch.close()  # never started, so it bound nothing
-        assert victim.exists(), 'close() unlinked a socket this hatch never bound'
-        hatch2 = UnixSocketHatch(splice_subprocess(['cat']), name='v', socket_path=str(victim))
-        with pytest.raises(OSError, match='ddress already in use'):
-            hatch2.start()
-        assert victim.exists(), 'start() unlinked a live socket it did not own'
-    finally:
-        other.close()
-
-
-def test_grace_zero_still_reaps() -> None:
+def test_grace_zero_still_reaps(serve, monkeypatch: pytest.MonkeyPatch) -> None:
     """``grace=0.0`` must still reap.
 
     ``wait(timeout=0.0)`` is a single ``WNOHANG`` poll that necessarily loses the
     race against the signal it just sent, which is why the final ``wait()`` is
     untimed.
 
-    Driven through ``close()`` rather than by disconnecting: a command that writes
+    Driven by ending the launch rather than by disconnecting: a command that writes
     nothing and ignores stdin EOF holds its slot by design (there is no
-    per-connection lifetime cap), so ``close()`` is what makes the reap run.
+    per-connection lifetime cap), so ending the launch is what makes the reap run.
     """
     verdicts: list[Process] = []
 
-    def handler(_stream: Stream) -> Process:
+    def choose(_stream: Stream) -> Process:
         verdict = Process([sys.executable, '-c', 'import time; time.sleep(300)'])
         verdicts.append(verdict)
         return verdict
 
     graces: list[float] = []
-    real_reap = unix_module._reap
+    real_reap = _stdio._reap_all
 
-    def spy(proc: subprocess.Popen[bytes], grace: float, pgid: int | None = None) -> None:
+    def spy(commands: Sequence[tuple[subprocess.Popen[bytes], int | None]], grace: float) -> None:
         graces.append(grace)
-        real_reap(proc, grace, pgid)
+        real_reap(commands, grace)
 
-    unix_module._reap = spy
-    hatch = UnixSocketHatch(handler, name='z', max_conns=6, grace=0.0)
-    hatch.start()
-    conns = []
-    try:
-        for _ in range(6):
-            conns.append(_dial(hatch))
-        assert _wait_until(lambda: sum(v.proc is not None for v in verdicts) == 6), (
-            f'only {sum(v.proc is not None for v in verdicts)} of 6 connections were served'
-        )
-    finally:
-        hatch.close()
-        unix_module._reap = real_reap
-        for conn in conns:
-            conn.close()
-    # The reap must have run at the hatch's grace, not at the contract-rejection
+    monkeypatch.setattr(_stdio, '_reap_all', spy)
+    hatch = serve(to_stdio_of(choose, max_conns=6, grace=0.0), name='z')
+    with contextlib.ExitStack() as conns:
+        try:
+            for _ in range(6):
+                conns.enter_context(_dial(hatch.socket_path))
+            assert _wait_until(lambda: sum(v.proc is not None for v in verdicts) == 6), (
+                f'only {sum(v.proc is not None for v in verdicts)} of 6 connections were served'
+            )
+        finally:
+            hatch.close()
+    # The reap must have run at the handler's grace, not at the contract-rejection
     # budget; without this the test can pass vacuously.
     assert graces, 'no reap ran at all'
-    assert all(g == 0.0 for g in graces), f'grace=0.0 never reached _reap: {graces}'
+    assert all(g == 0.0 for g in graces), f'grace=0.0 never reached _reap_all: {graces}'
     pids = [v.proc.pid for v in verdicts if v.proc is not None]
     assert _wait_until(lambda: not [pid for pid in pids if _is_zombie(pid)], timeout=30), (
         f'unreaped zombies at grace=0.0: {[pid for pid in pids if _is_zombie(pid)]}'
@@ -256,45 +196,46 @@ def test_process_contract_rejection_reaps_the_group() -> None:
     assert proc.poll() is not None, 'rejected Popen was never waited'
 
 
-def test_transient_accept_errors_do_not_retire_the_hatch(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_transient_accept_errors_do_not_retire_the_hatch(serve, monkeypatch: pytest.MonkeyPatch) -> None:
     """EMFILE from the controller must not leave the hatch permanently deaf.
 
-    Returning from the accept loop leaves ``_started`` true and ``_srv`` live, so
-    ``start()`` short-circuits for ever and dials pile up in the backlog with no
-    diagnostic.
+    An accept loop that returned on it would leave the launch's listener open and
+    unserved, so every later dial would wait in the backlog for good.
     """
-    hatch = UnixSocketHatch(splice_subprocess(['cat']), name='a', max_conns=2, grace=0.5)
-    hatch.start()
-    try:
-        real_accept = socket.socket.accept
-        failures = {'left': 3}
+    handoffs: list[Handoff] = []
+    serving = to_stdio(['cat'], max_conns=2, grace=0.5)
 
-        def flaky(self):
-            if failures['left'] > 0 and self is hatch._srv:
-                failures['left'] -= 1
-                raise OSError(errno.EMFILE, 'Too many open files')
-            return real_accept(self)
+    def handler(handoff: Handoff) -> None:
+        handoffs.append(handoff)
+        serving(handoff)
 
-        monkeypatch.setattr(socket.socket, 'accept', flaky)
-        # The loop is already parked inside the *unpatched* accept, so land one
-        # dial to release it; the next iteration reaches the patched version.
-        _dial(hatch).close()
-        assert _wait_until(lambda: failures['left'] == 0, timeout=15), 'accept() was never retried'
-        monkeypatch.undo()
-        conn = _dial(hatch)
+    hatch = serve(handler, name='a')
+    listener = handoffs[0].listener
+    real_accept = socket.socket.accept
+    failures = {'left': 3}
+
+    def flaky(self):
+        if failures['left'] > 0 and self is listener:
+            failures['left'] -= 1
+            raise OSError(errno.EMFILE, 'Too many open files')
+        return real_accept(self)
+
+    monkeypatch.setattr(socket.socket, 'accept', flaky)
+    # The accept loop polls the listener and calls accept() only once a dial waits there.
+    _dial(hatch.socket_path).close()
+    assert _wait_until(lambda: failures['left'] == 0, timeout=15), 'accept() was never retried'
+    monkeypatch.undo()
+    with _dial(hatch.socket_path) as conn:
         conn.sendall(b'alive\n')
         assert conn.recv(64) == b'alive\n', 'the hatch never recovered from a transient accept error'
-        conn.close()
-    finally:
-        hatch.close()
 
 
 # --------------------------------------------------------------------------- #
-# splice_subprocess contract                                                   #
+# to_stdio contract                                                            #
 # --------------------------------------------------------------------------- #
 def test_stderr_pipe_is_refused() -> None:
     with pytest.raises(ValueError, match=r'stderr=subprocess\.PIPE is not supported'):
-        splice_subprocess(['cat'], stderr=subprocess.PIPE)
+        to_stdio(['cat'], stderr=subprocess.PIPE)
 
 
 # --------------------------------------------------------------------------- #
@@ -316,46 +257,44 @@ def test_the_connector_path_has_one_definition() -> None:
 # --------------------------------------------------------------------------- #
 # Collision checking                                                           #
 # --------------------------------------------------------------------------- #
-# Never bound, never created: only the collision arithmetic looks at them.
+# Never bound, never created: the wiring only formats them into bwrap binds.
 _FAKE_A = '/nonexistent/postern-test/a.sock'
 _FAKE_B = '/nonexistent/postern-test/b.sock'
 _FAKE_C = '/nonexistent/postern-test/c.sock'
-_FAKE_SAME = '/nonexistent/postern-test/same.sock'
 
 
-class _FakeHatch:
-    def __init__(self, name: str | None, path: str) -> None:
-        if name is not None:
-            self.guest_name = name
-        self.socket_path = path
+class _UnnamedHatch:
+    """A hatch that serves each launch itself and has no name, as a `postern.grpc.GrpcHatch` is."""
 
-    def accepting(self):
-        raise AssertionError('not launched')
+    def serving(self, socket_path: str, launch_token: bytes) -> contextlib.AbstractContextManager[object]:
+        raise AssertionError(f'served {launch_token!r} at {socket_path}, but nothing here launches')
+
+
+def _hatch(name: str | None) -> _UnnamedHatch | UnixSocketHatch:
+    return _UnnamedHatch() if name is None else UnixSocketHatch(name, to_stdio(['cat']))
 
 
 @pytest.mark.parametrize(
-    ('hatches', 'expected'),
+    ('names', 'expected'),
     [
-        ([_FakeHatch(None, _FAKE_A), _FakeHatch('hatch', _FAKE_B)], 'guest socket paths'),
-        ([_FakeHatch('a', _FAKE_SAME), _FakeHatch('b', _FAKE_SAME)], 'host socket paths'),
-        ([_FakeHatch('repo', _FAKE_A), _FakeHatch('REPO', _FAKE_B)], 'guest environment variables'),
+        ((None, 'hatch'), 'guest socket paths'),
+        (('repo', 'REPO'), 'guest environment variables'),
     ],
 )
-def test_colliding_hatches_are_refused(hatches: list[object], expected: str) -> None:
+def test_colliding_hatches_are_refused(names: tuple[str | None, ...], expected: str) -> None:
     with pytest.raises(ValueError, match=expected):
-        Sandbox(SandboxProfile(), hatch=hatches)  # type: ignore[arg-type]
+        Sandbox(SandboxProfile(), hatch=[_hatch(name) for name in names])
 
 
 def test_a_legitimate_hatch_set_is_still_accepted() -> None:
-    sandbox = Sandbox(
-        SandboxProfile(),
-        hatch=[_FakeHatch(None, _FAKE_A), _FakeHatch('x', _FAKE_B), _FakeHatch('y', _FAKE_C)],  # type: ignore[arg-type]
-    )
-    _binds, env = sandbox._hatch_wiring([_FAKE_A, _FAKE_B, _FAKE_C])
+    hatches = [_hatch(None), _hatch('x'), _hatch('y')]
+    with Sandbox(SandboxProfile(), hatch=hatches) as sandbox:
+        _binds, env = sandbox._hatch_wiring(list(zip(hatches, (_FAKE_A, _FAKE_B, _FAKE_C), strict=True)))
     assert env == {
         'POSTERN_HATCH': '/run/postern/hatch.sock',
         'POSTERN_HATCH_X': '/run/postern/x.sock',
         'POSTERN_HATCH_Y': '/run/postern/y.sock',
+        'POSTERN_CONNECT': GUEST_CONNECT,
     }
 
 
@@ -365,7 +304,7 @@ def test_a_legitimate_hatch_set_is_still_accepted() -> None:
 _CONNECTOR = str(pathlib.Path(__file__).resolve().parent.parent / 'src' / 'postern' / '_stream_connect.py')
 
 
-def test_connector_moves_bulk_bytes_both_ways() -> None:
+def test_connector_moves_bulk_bytes_both_ways(serve) -> None:
     """Full duplex through the connector the sandbox actually binds in.
 
     ``test_large_payload_streams_without_a_ceiling`` passes with a two-threaded
@@ -375,51 +314,51 @@ def test_connector_moves_bulk_bytes_both_ways() -> None:
     # buffers, both pipe buffers and the command's own queue. 8 MiB clears on a
     # container with generous buffers even on the blocking connector.
     payload = 64 * _MIB
-    with _serving(UnixSocketHatch(splice_subprocess(['cat']), name='d', grace=3.0)) as hatch:
-        proc = subprocess.Popen(
-            [sys.executable, _CONNECTOR, hatch.socket_path],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-        )
-        got = bytearray()
+    hatch = serve(to_stdio(['cat'], grace=3.0), name='d')
+    proc = subprocess.Popen(
+        [sys.executable, _CONNECTOR, hatch.socket_path],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    )
+    got = bytearray()
 
-        def read() -> None:
-            with contextlib.suppress(OSError):
-                assert proc.stdout is not None
-                while chunk := proc.stdout.read(65536):
-                    got.extend(chunk)
+    def read() -> None:
+        with contextlib.suppress(OSError):
+            assert proc.stdout is not None
+            while chunk := proc.stdout.read(65536):
+                got.extend(chunk)
 
-        reader = threading.Thread(target=read, daemon=True)
-        reader.start()
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
 
-        def write() -> None:
-            # In chunks, not one giant write: the wedge needs the writer to keep
-            # coming back for more while every buffer in the cycle is already full.
-            with contextlib.suppress(OSError):
-                assert proc.stdin is not None
-                block = b'Q' * 65536
-                for _ in range(payload // 65536):
-                    proc.stdin.write(block)
-                proc.stdin.flush()
-                proc.stdin.close()
+    def write() -> None:
+        # In chunks, not one giant write: the wedge needs the writer to keep
+        # coming back for more while every buffer in the cycle is already full.
+        with contextlib.suppress(OSError):
+            assert proc.stdin is not None
+            block = b'Q' * 65536
+            for _ in range(payload // 65536):
+                proc.stdin.write(block)
+            proc.stdin.flush()
+            proc.stdin.close()
 
-        writer = threading.Thread(target=write, daemon=True)
-        writer.start()
-        writer.join(60)
-        reader.join(60)
-        proc.kill()
-        proc.wait(30)
+    writer = threading.Thread(target=write, daemon=True)
+    writer.start()
+    writer.join(60)
+    reader.join(60)
+    proc.kill()
+    proc.wait(30)
     assert len(got) == payload, f'{len(got)} of {payload} bytes echoed'
 
 
-def test_connector_works_when_stdin_is_not_a_pipe() -> None:
+def test_connector_works_when_stdin_is_not_a_pipe(serve) -> None:
     """``epoll_ctl`` rejects regular files and ``/dev/null`` with EPERM.
 
     The sandbox gives entrypoints ``stdin=DEVNULL``, so an in-guest invocation
     inherits it.
     """
-    hatch = UnixSocketHatch(splice_subprocess(['sh', '-c', 'echo HELLO']), name='n', grace=2.0)
-    with _serving(hatch), open(os.devnull) as devnull:
+    hatch = serve(to_stdio(['sh', '-c', 'echo HELLO'], grace=2.0), name='n')
+    with open(os.devnull) as devnull:
         done = subprocess.run(
             [sys.executable, _CONNECTOR, hatch.socket_path],
             stdin=devnull,
@@ -442,10 +381,10 @@ def test_connector_reports_a_failure_rather_than_exiting_zero(tmp_path: pathlib.
 
 
 # --------------------------------------------------------------------------- #
-# Disposition: what the kernel says, now that nothing copies                   #
+# Disposition: what the kernel says, since nothing copies                      #
 # --------------------------------------------------------------------------- #
 @pytest.mark.skipif(sys.platform != 'linux', reason='AF_UNIX close only resets the peer on Linux')
-def test_the_kernel_propagates_the_commands_disposition() -> None:
+def test_the_kernel_propagates_the_commands_disposition(serve) -> None:
     """EOF when the command finished, a reset when it died mid-request.
 
     The reason the `Process` path does not drain: for a stream with no framing of its
@@ -453,8 +392,7 @@ def test_the_kernel_propagates_the_commands_disposition() -> None:
     """
 
     def outcome(argv: list[str], payload: bytes, *, half_close: bool) -> str:
-        with _serving(UnixSocketHatch(splice_subprocess(argv), name='d', grace=1.0)) as hatch:
-            conn = _dial(hatch)
+        with serve(to_stdio(argv, grace=1.0), name='d') as hatch, _dial(hatch.socket_path) as conn:
             with contextlib.suppress(OSError):
                 conn.sendall(payload)
                 if half_close:
@@ -466,8 +404,6 @@ def test_the_kernel_propagates_the_commands_disposition() -> None:
                 return 'reset'
             except OSError:
                 return 'error'
-            finally:
-                conn.close()
             return 'eof'
 
     assert outcome(['sh', '-c', 'cat >/dev/null; echo done'], b'x' * 4096, half_close=True) == 'eof'

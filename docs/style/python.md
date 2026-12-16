@@ -48,7 +48,8 @@ The cost is a little extra typing at call sites.
   `Mapping`, `Sequence`, `Callable`, …). These are language vocabulary; qualifying them adds noise without clarity.
 - `from __future__ import ...` — future-statement syntax, not a normal import.
 - A module's own `__all__` re-exports: [`../../src/postern/__init__.py`](../../src/postern/__init__.py) is the
-  package's public API surface, and `postern.unix` re-exports `guest_env_var` and `guest_socket_path` as the surface a
+  package's public API surface, `postern.handlers` re-exports `Process` and `Stream`, which its handlers take and
+  return, and `postern.unix` re-exports `guest_env_var` and `guest_socket_path` as the surface a
   caller building a guest command line by hand reaches them through. Naming each exported symbol is that line's job.
   Everything a module imports for its *own* use goes through the module, even from a sibling in the same package.
 - Tests and examples importing postern itself, at either level: the public API (`from postern import Sandbox`), which

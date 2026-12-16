@@ -360,38 +360,89 @@ def test_an_interrupted_start_leaves_no_guest(sandbox, monkeypatch):
 
 
 class _RecordingHatch:
-    """A hatch that only records whether it is serving.
+    """A hatch that only records whether it is serving a launch.
 
-    A class rather than a generator context manager: a generator is closed when it
-    is garbage-collected, which would end a leaked serving context by accident.
+    Its serving context is a class rather than a generator context manager: a
+    generator is closed when it is garbage-collected, which would end a leaked
+    serving context by accident.
     """
 
     guest_name = 'recording'
 
-    def __init__(self, path: pathlib.Path) -> None:
-        self.socket_path = str(path)
-        self.serving = False
+    def __init__(self) -> None:
+        self.is_serving = False
+        self.stopped_on: list[str] = []
 
-    def accepting(self) -> _RecordingHatch:
+    def serving(self, socket_path: str, launch_token: bytes) -> _RecordingHatch:
+        assert launch_token == b''
+        pathlib.Path(socket_path).touch()
         return self
 
     def __enter__(self) -> None:
-        pathlib.Path(self.socket_path).touch()
-        self.serving = True
+        self.is_serving = True
 
     def __exit__(self, *_exc: object) -> None:
-        self.serving = False
+        self.is_serving = False
+        self.stopped_on.append(threading.current_thread().name)
 
 
-def test_a_start_failing_before_bwrap_stops_serving_the_hatches(tmp_path, monkeypatch):
+def test_a_start_failing_before_bwrap_stops_serving_the_hatches(monkeypatch):
     def broken_install() -> typing.NoReturn:
         raise RuntimeError('seccomp filter is missing')
 
-    hatch = _RecordingHatch(tmp_path / 'recording.sock')
-    monkeypatch.setattr(_seccomp, 'load_filter', broken_install)
-    with pytest.raises(RuntimeError, match='seccomp filter is missing'):
-        Sandbox(hatch=hatch).start(['true'])
-    assert not hatch.serving
+    hatch = _RecordingHatch()
+    served = []
+    monkeypatch.setattr(_seccomp, 'load_filter', lambda: served.append(hatch.is_serving) or broken_install())
+    with Sandbox(hatch=hatch) as sandbox, pytest.raises(RuntimeError, match='seccomp filter is missing'):
+        sandbox.start(['true'])
+    assert served == [True], 'the hatch was serving when the start failed'
+    assert not hatch.is_serving
+
+
+def test_an_interrupted_start_leaves_its_hatches_to_the_launch_still_using_them(monkeypatch):
+    hatch = _RecordingHatch()
+    serving_late_in_the_launch: list[bool] = []
+    real = _sandbox._hold_init
+
+    def slow_hold(*args, **kwargs):
+        pidfd = real(*args, **kwargs)
+        time.sleep(0.3)
+        serving_late_in_the_launch.append(hatch.is_serving)
+        return pidfd
+
+    def interrupt(*_args: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(_sandbox, '_hold_init', slow_hold)
+    with Sandbox(hatch=hatch) as sandbox:
+        previous = signal.signal(signal.SIGALRM, interrupt)
+        try:
+            signal.setitimer(signal.ITIMER_REAL, 0.1)
+            with pytest.raises(KeyboardInterrupt):
+                sandbox.start_bash('true')
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, previous)
+        deadline = time.monotonic() + 10
+        while not hatch.stopped_on and time.monotonic() < deadline:
+            time.sleep(0.02)
+    assert serving_late_in_the_launch == [True], 'the caller closed the hatch under the launch'
+    assert hatch.stopped_on == ['postern-start']
+
+
+def test_a_start_whose_thread_cannot_be_started_stops_serving_the_hatches(monkeypatch):
+    real = threading.Thread.start
+
+    def refuse(thread: threading.Thread) -> None:
+        if thread.name == 'postern-start':
+            raise RuntimeError("can't start new thread")
+        real(thread)
+
+    monkeypatch.setattr(threading.Thread, 'start', refuse)
+    hatch = _RecordingHatch()
+    with Sandbox(hatch=hatch) as sandbox, pytest.raises(RuntimeError, match="can't start new thread"):
+        sandbox.start(['true'])
+    assert hatch.stopped_on == ['MainThread']
 
 
 def test_a_slow_launch_does_not_hold_up_another(sandbox, monkeypatch):

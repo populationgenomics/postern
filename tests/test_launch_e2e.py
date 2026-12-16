@@ -19,7 +19,8 @@ from collections.abc import Iterator
 import pytest
 
 import postern
-from postern import IsolationError, Sandbox, SandboxProfile, _process, _sandbox, available, build_init
+from postern import IsolationError, Sandbox, SandboxProfile, _process, _sandbox, available, build_init, handlers
+from postern.unix import UnixSocketHatch
 
 pytestmark = pytest.mark.skipif(not available(), reason='requires Linux + bubblewrap')
 requires_root = pytest.mark.skipif(os.geteuid() != 0, reason='a uid drop needs root')
@@ -372,3 +373,26 @@ def test_a_guest_reaches_a_hatch_served_for_its_launch_on_a_socket_only_its_uid_
     # Traversable by others only where bwrap, at another uid than the controller, has to traverse it.
     assert (held.st_uid, stat.S_IMODE(held.st_mode)) == (os.geteuid(), 0o700 if host_uid is None else 0o711)
     assert not os.path.exists(directory)
+
+
+_ASK_THE_NAMED_HATCH = _ASK_THE_HATCH.replace("'POSTERN_HATCH'", "'POSTERN_HATCH_TOKEN'")
+
+
+@pytest.mark.parametrize('host_uid', [None, pytest.param(65534, marks=requires_root)], ids=['no-drop', 'uid-drop'])
+@pytest.mark.usefixtures('reachable_init')
+def test_a_guest_reaches_a_unix_socket_hatch_on_a_socket_only_its_uid_can_open(host_uid):
+    seen: list[os.stat_result] = []
+
+    def handler(handoff: handlers.Handoff) -> None:
+        path = handoff.listener.getsockname()
+        seen.extend((os.stat(path), os.stat(os.path.dirname(path))))
+        handlers.on_thread(lambda connection, launch_token: connection.sendall(launch_token))(handoff)
+
+    guest_host_uid = os.geteuid() if host_uid is None else host_uid
+    with Sandbox(SandboxProfile(host_uid=host_uid), hatch=UnixSocketHatch('token', handler)) as sandbox:
+        result = sandbox.run(['python3', '-c', _ASK_THE_NAMED_HATCH], timeout=30, launch_token=b'launch-8')
+    assert result.ok, result.stderr
+    assert result.stdout.strip() == 'launch-8'
+    bound, held = seen
+    assert (bound.st_uid, stat.S_IMODE(bound.st_mode)) == (guest_host_uid, 0o600)
+    assert (held.st_uid, stat.S_IMODE(held.st_mode)) == (os.geteuid(), 0o700 if host_uid is None else 0o711)
