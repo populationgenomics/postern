@@ -16,7 +16,7 @@ kv_hatch = grpc.GrpcHatch(allowlist={'/kv.Store/Get'})
 kv_hatch.add_servicer(kv_pb2_grpc.add_StoreServicer_to_server, store)
 
 with postern.Sandbox(
-  postern.SandboxProfile(host_uid=65534),
+  postern.SandboxProfile(host_uid=65534),  # root controller only; omit host_uid when non-root
   hatch=[
     kv_hatch,
     unix.UnixSocketHatch('repo', handlers.to_stdio(['git', 'upload-pack', '/srv/repo.git'])),
@@ -31,9 +31,10 @@ binds no socket, starts no server and spawns no thread. Each call to `sandbox.ru
 its own sockets, servers and threads, records them on a single `contextlib.ExitStack` (`resources`), and hands that stack
 to the resulting `postern.Process` so `Process.close()` tears everything down.
 
-Two concurrent launches on `sandbox` share no runtime state in postern and take no lock against each other. They share
-only the callbacks or servicers you passed in (`handle`, `choose`, or a servicer registered with `add_servicer`) and one
-process-wide helper thread that invokes `posix_spawn` (`postern-spawner`, covered in [Phase 2](#2-spawning-the-sandbox)).
+Two concurrent launches on `sandbox` share no hatch state. Aside from the callbacks or servicers you passed in
+(`handle`, `choose`, or a servicer registered with `add_servicer`), the only process-wide state they touch is
+`_Spawner` — one helper thread (`postern-spawner`), its work queue, and the lock that guards starting that thread
+(covered in [Phase 2](#2-spawning-the-sandbox)).
 
 A full launch passes through five phases, in order:
 
@@ -47,10 +48,10 @@ Which phases run depends on which hatches the `Sandbox` carries:
 
 | Hatch configuration | Phases that run | Why |
 | --- | --- | --- |
-| No hatches | 2 → 5 | No sockets or handlers exist; `bwrap` spawns and runs until `Process.close()`. |
+| No hatches | 2 → 5 | No sockets or handlers exist; `bwrap` spawns, runs until the command exits (or `Process` stops it), and is reaped in `Process.close()`. |
 | `GrpcHatch` | 1 → 2 → 4 → 5 | Phase 1 binds the Unix socket and starts this launch's `grpc.Server` before `bwrap` starts, so no `--hold` barrier (Phase 3) is needed. |
 | `UnixSocketHatch` | 1 → 2 → 3 → 4 → 5 | Phase 1 binds the Unix socket on disk so `bwrap --ro-bind` can mount it, while calling `handler(handoff)` is deferred to Phase 3 (`--hold`) so a failed `bwrap` setup invokes no handler and mixed socket hatches run in declaration order (skipping only `postern-listen`). |
-| `TcpSocketHatch` | 2 → 3 → 4 → 5 | Phase 1 records the pending port and creates no host socket directory (unless a Unix/gRPC hatch is also present); Phase 3 runs `postern-listen` inside the guest's new network namespace and calls `handler(handoff)`. |
+| `TcpSocketHatch` | 2 → 3 → 4 → 5 | No host socket file exists before `bwrap` starts; Phase 3 runs `postern-listen` inside the guest's new network namespace and calls `handler(handoff)`. |
 
 ---
 
@@ -63,7 +64,7 @@ restrictions bind it — clarifies why the helper binaries and defaults look the
 
 | Process | Role | Namespaces & network | UID & capabilities | Filesystem, syscalls & limits |
 | --- | --- | --- | --- | --- |
-| `postern-init` (`_init.c`, started via `bwrap --as-pid-1`) | PID 1 of the guest: `--hold` barrier, signal forwarding to the command's process group, zombie reaping | New `user`, `mnt`, `pid`, `net` (loopback only, no egress), `ipc`, `uts`, and `cgroup` (unless `cgroup_namespace=False`) | `guest_uid`/`guest_gid` (`65534` default) inside userns; `host_uid` (or controller's uid) on the host; `--cap-drop ALL`; `--new-session`; `--die-with-parent` | Read-only system binds (`/usr`, `/lib*`, … from host or `profile.rootfs`), read-only hatch sockets (`0600`), masked `/proc` & `/dev`, `1777` `/tmp` tmpfs, one writable `/workspace` (checked not to be `cgroupfs`), `--clearenv` (`profile.env` + hatch vars only), seccomp-BPF denylist (`seccomp=True`). Calls `prctl(PR_SET_DUMPABLE, 0)` and closes `--hold` before forking the command so same-uid guest code cannot read `/proc/1` or touch the hold socket. |
+| `postern-init` (`_init.c`, started via `bwrap --as-pid-1`) | PID 1 of the guest: `--hold` barrier, signal forwarding to the command's process group, zombie reaping | New `user`, `mnt`, `pid`, `net` (loopback only, no egress), `ipc`, `uts`, and `cgroup` (unless `cgroup_namespace=False`) | `guest_uid`/`guest_gid` (`65534` default) inside userns; `host_uid` (or controller's uid) on the host; `--cap-drop ALL`; `--new-session`; `--die-with-parent` | Read-only system binds (`/usr`, `/lib*`, … from host or `profile.rootfs`), read-only hatch sockets (`0600`), fresh `/proc` (with sensitive paths re-bound read-only) and `/dev` mounts, `1777` `/tmp` tmpfs, one writable `/workspace` (checked not to be `cgroupfs`), `--clearenv` (`profile.env` + hatch vars only), seccomp-BPF denylist (`seccomp=True`). Calls `prctl(PR_SET_DUMPABLE, 0)` and closes `--hold` before forking the command so same-uid guest code cannot read `/proc/1` or touch the hold socket. |
 | **Guest command** (forked by `postern-init`) | Runs `run`'s `argv`, `run_bash`'s shell, or `run_python`'s `_guest.py` shim | Inherited from `postern-init` | Inherited from `postern-init`, in its own process group (`setpgid(0, 0)`) with default signal dispositions and an empty signal mask | Inherited mounts, clean env and seccomp filter, plus `RLIMIT_NPROC` (`rlimit_nproc`, `1024` default) and optional `RLIMIT_AS` (`rlimit_as`; applied before `exec` for `run`/`run_bash`, or inside `_guest.py` after interpreter startup for `run_python`). |
 
 ### On the host (trusted side)
@@ -160,10 +161,10 @@ Four design constraints shape this chain:
    with default disposition).
 3. **Why `posix_spawn` into `postern-launch` (`_launch.c`) instead of `fork`.** Controllers are typically multithreaded
    servers. Forking a multithreaded process copies one thread into an address space locked by others and triggers
-   library `pthread_atfork` handlers (gRPC's can abort the child). `_spawn` verifies that `pidfd_open` works
-   (`_require_init_control`) and that glibc's `posix_spawn` uses `CLONE_VM | CLONE_VFORK` rather than `fork`
-   (`_require_spawn_without_fork`), then `posix_spawn`s `postern-launch` to close stray fds, apply `host_uid`/`host_gid`
-   if configured, and `exec` `bwrap`.
+   library `pthread_atfork` handlers (gRPC's can abort the child). `_spawn` checks that `pidfd_open` works
+   (`_require_init_control`) and that the host libc is not a glibc older than 2.24 (`_require_spawn_without_fork` —
+   from 2.24 glibc's `posix_spawn` uses `CLONE_VM | CLONE_VFORK` rather than `fork`, and musl's never forks), then
+   `posix_spawn`s `postern-launch` to close stray fds, apply `host_uid`/`host_gid` if configured, and `exec` `bwrap`.
 4. **Why `_hold_init` verifies the PID through a `pidfd`.** `bwrap` writes `postern-init`'s host PID to `--info-fd` as
    soon as it creates the namespaces — *before* mounting anything — and can reap `postern-init` if setup fails. To guard
    against PID recycling, `_hold_init` opens a `pidfd` on the reported PID, reads `PPid` from `/proc/<pid>/status`, and
@@ -184,6 +185,7 @@ Any callable taking a `handlers.Handoff` can serve a `UnixSocketHatch` or `TcpSo
 own background worker and returns promptly:
 
 ```python
+import contextlib
 import threading
 from postern import handlers, tcp
 
@@ -191,7 +193,7 @@ from postern import handlers, tcp
 def serve_launch(handoff: handlers.Handoff) -> None:
   with handoff.accept_connections() as conns:  # closes handoff when the launch ends or block exits
     for conn in conns:
-      with conn:
+      with conn, contextlib.suppress(OSError):  # a guest reset drops this connection, not the hatch
         conn.sendall(b'hello ' + handoff.token)
 
 
@@ -267,15 +269,17 @@ Three off-nominal paths during Phase 3 have defined outcomes:
 | Condition | Outcome |
 | --- | --- |
 | `bwrap` fails to build the sandbox (missing required bind, disallowed namespace) | `postern-init` never runs; the hold socket closes with EOF, `_init_runs` returns `False`, no handler is called, and `Process` reports `bwrap`'s exit status and stderr. |
-| A handler raises | `handing` closes that `Handoff`, `_launch` kills the held guest and unwinds any earlier `handing` contexts on `resources`, and the exception propagates unchanged to the caller. |
+| A handler raises | `handing` closes that `Handoff`, `_spawn` kills and reaps the held guest, `_start` unwinds any earlier `handing` contexts on `resources`, and the exception propagates unchanged to the caller. |
 | `postern-init` is killed externally while held | With a `TcpSocketHatch`, `postern-listen` sees the `pidfd` readable and no handler is called; otherwise handlers run and the release byte hits `BrokenPipeError` (suppressed). Either way `Process` returns and reports the killed status. |
 
 ---
 
 ## 4. Serving guest connections
 
-While the guest command runs, every byte on a hatch travels directly between the guest and whatever serves that hatch —
-no relay runs inside the guest, and postern pumps no connection bytes.
+While the guest command runs, bytes travel directly between the guest and whatever serves the hatch: postern pumps no
+connection bytes on the host, and no relay runs inside the guest (aside from the small stdlib connector bound at
+`$POSTERN_CONNECT`, which a guest invokes only when given a `unix.git_url` `ext::` URL so `git` can speak over a Unix
+socket).
 
 ### `GrpcHatch`: in-controller gRPC server
 
@@ -314,8 +318,8 @@ In Phase 3, `on_thread`'s handler constructed a `_Connections` pool — starting
 
 ```mermaid
 sequenceDiagram
-    participant A as postern-<hatch>-accept
-    participant W as postern-<hatch>-conn
+    participant A as postern-kv-accept
+    participant W as postern-kv-conn
     participant G as guest
 
     loop until Handoff.control hangs up
@@ -357,11 +361,11 @@ connection thread (`to_stdio(argv)` is `to_stdio_of` with a `choose` that always
 
 ```mermaid
 sequenceDiagram
-    participant W as postern-<hatch>-conn
+    participant W as postern-git-conn
     participant X as host command (own pgrp)
     participant G as guest
 
-    W->>W: choose(stream) -> handlers.Process(argv) or None
+    W->>W: choose(stream) returns handlers.Process(argv) or None
     W->>X: spawn with accepted socket as fds 0 and 1
     G->>X: stream bytes via kernel socket buffer
     X->>G: stream bytes via kernel socket buffer
@@ -375,9 +379,9 @@ sequenceDiagram
 ordinary blocking mode for the child process. Once `choose` returns a `handlers.Process`, the accepted socket is
 duplicated directly onto the child's `stdin` and `stdout`, so data moves straight through the kernel and half-close
 works natively. Each command starts in its own session/process group; when the leader exits, postern observes the exit
-*without* reaping the PID (`waitid(..., WNOWAIT)` / `/proc`), sends `SIGKILL` to the process group while the leader's
-PID still anchors the PGID against reuse, and only then reaps the leader so background children cannot hold the guest's
-socket open.
+*without* reaping the PID (`os.waitid(..., WNOWAIT)` on Linux and Python 3.13+ macOS, `kqueue` `EVFILT_PROC` on older
+macOS/BSDs, falling back to `Popen.poll()`), sends `SIGKILL` to the process group while the leader's PID still anchors
+the PGID against reuse, and only then reaps the leader so background children cannot hold the guest's socket open.
 
 ### `to_service(path)` and `Receiver`: out-of-process service
 
@@ -401,7 +405,7 @@ control link until Phase 5 (`SOCK_SEQPACKET` delivers the frame whole or not at 
 sequenceDiagram
     participant S as postern-start (controller)
     participant R as Receiver.serve (service)
-    participant T as postern-<hatch>-launch (service)
+    participant T as postern-8080-launch (service)
     participant H as handler (service)
 
     S->>R: connect + sendmsg(hatch, token, SCM_RIGHTS listener)
@@ -411,7 +415,7 @@ sequenceDiagram
     T->>H: enter handing(handler, listener, token)
     Note over T: poll(launch control socket, service stop socket)
     S->>T: Process.close() hangs up launch control socket
-    T->>H: exit handing -> stop accepting, shut down conns, reap & join
+    T->>H: exit handing, stop accepting, shut down conns, reap and join
 ```
 
 On the service side, `Receiver` offers two levels:
@@ -485,8 +489,9 @@ Each step in that order removes a class of race or hang:
 5. **Remove the per-launch socket directory.**
 
 Every wait during `Process.close()` is bounded; a thread that outlives its join budget logs at `WARNING` and is left to
-exit on its own (every background thread postern starts is `daemon=True`, so an unclosed launch or stuck handler never
-hangs interpreter exit):
+return on its own (`postern-start`, `postern-spawner` and the socket-hatch threads are `daemon=True`; `postern-discard`
+and the `postern-grpc` pool workers are non-daemon, so a gRPC servicer method that never returns still keeps the
+interpreter from exiting):
 
 | Teardown wait | Bound |
 | --- | --- |
@@ -511,26 +516,28 @@ was never reached.
 | --- | --- | --- |
 | `_serve_hatches` raises (Phase 1) | Partial socket dir, sockets or gRPC servers | `_supervised` closes `resources` on the caller's thread. |
 | `postern-start` thread cannot start | Socket dir, Unix listeners, gRPC servers | `_start` closes `resources` on the caller's thread (`RuntimeError`). |
-| Anything raises on `postern-start` (Phases 2–3) | Possibly `bwrap`, `postern-init` and earlier handoffs | `postern-start` kills any spawned `Launch`, closes any unhanded `Handoff`, and closes `resources`. |
+| Anything raises on `postern-start` (Phases 2–3) | Possibly `bwrap`, `postern-init` and earlier handoffs | `_spawn` discards any spawned `Launch`, `handing` closes any failing `Handoff`, and `_start` closes `resources` on `postern-start`. |
 | Caller receives `KeyboardInterrupt` while waiting | Launch still running on `postern-start` | `postern-start` finishes `_launch`, sees `_Job` abandoned, and kills and closes the `Process` (caller never touches `resources` concurrently). |
 
 ### Threads
 
-| Thread name | Scope | Lifetime | Role |
-| --- | --- | --- | --- |
-| `postern-spawner` | 1 per controller process | Process lifetime | Calls `os.posix_spawn` on `postern-launch` with `SIGTERM` masked. |
-| `postern-start` | 1 per launch | Until `Sandbox._start` returns `Process` | Runs `_launch`, `_hold_init`, `_open_ports` and every `handler(handoff)`. |
-| `postern-discard` | 1 per cancelled `astart*` | Until abandoned `Process.close()` finishes | Tears down a launch whose asyncio task was cancelled during startup. |
-| `postern-<hatch>-accept` | 1 per launch per in-process socket hatch | Until launch ends | Gated by `max_conns` semaphore; calls `Handoff.accept()`. |
-| `postern-<hatch>-conn` | 1 per active guest connection | Connection duration | Runs `handle(conn, token)` or `_stdio.Commands.serve(conn)`. |
-| `postern-grpc_0`, `postern-grpc_1`, … | Up to `max_workers` per launch per `GrpcHatch` | Until launch ends | Executes gRPC servicer methods. |
-| `postern-<hatch>-launch` | 1 per active launch in `Receiver.serve` | Until launch ends or `Receiver` closes | Enters `handing` in the service and polls launch control + receiver stop sockets. |
+| Thread name | Scope | Daemon | Lifetime | Role |
+| --- | --- | --- | --- | --- |
+| `postern-spawner` | 1 per controller process | Yes | Process lifetime | Calls `os.posix_spawn` on `postern-launch` with `SIGTERM` masked. |
+| `postern-start` | 1 per launch | Yes | Until `Sandbox._start` returns `Process` | Runs `_launch`, `_hold_init`, `_open_ports` and every `handler(handoff)`. |
+| `postern-discard` | 1 per cancelled `astart*` | No | Until abandoned `Process.close()` finishes | Tears down a launch whose asyncio task was cancelled during startup. |
+| `postern-<hatch>-accept` | 1 per launch per in-process socket hatch | Yes | Until launch ends | Gated by `max_conns` semaphore; calls `Handoff.accept()`. |
+| `postern-<hatch>-conn` | 1 per active guest connection | Yes | Connection duration | Runs `handle(conn, token)` or `_stdio.Commands.serve(conn)`. |
+| `postern-grpc_0`, `postern-grpc_1`, … | Up to `max_workers` per launch per `GrpcHatch` | No (`atexit`-joined pool) | Until launch ends | Executes gRPC servicer methods. |
+| `postern-<hatch>-launch` | 1 per active launch in `Receiver.serve` | Yes | Until launch ends or `Receiver` closes | Enters `handing` in the service and polls launch control + receiver stop sockets. |
 
 ### Locks and `fork()`
 
 Postern's locks each guard in-memory bookkeeping on a single object (`Handoff` and `Receiver` waiter counts,
-`_Connections` and `_stdio.Commands` live-connection tables, `Process` lifecycle flags, `_Job` handoff state), plus the
-thread-startup lock on `_Spawner`. None is held across I/O, subprocess reaping or thread joins.
+`_Connections` and `_stdio.Commands` live-connection tables, `Process` lifecycle flags, `Launch._reap_lock`, `_Job`
+handoff state), plus the thread-startup lock on `_Spawner`. Several are held across non-blocking syscalls
+(`waitpid(..., WNOHANG)`, `shutdown()`, `pidfd_send_signal`), while none is ever held across a blocking wait for a
+guest, command or thread to finish.
 
 Because `fork()` duplicates locks and descriptors without copying other threads:
 
