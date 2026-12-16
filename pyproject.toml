@@ -12,7 +12,7 @@ license = { text = "MIT" }
 authors = [{ name = "Centre for Population Genomics" }]
 keywords = ["sandbox", "bubblewrap", "isolation", "untrusted-code", "seccomp", "rpc", "agent", "tool-use"]
 # The core is pure stdlib, with bubblewrap at the OS layer. The gRPC hatch is an
-# extra; the stream hatch is stdlib too.
+# extra; the Unix socket hatch is stdlib too.
 dependencies = []
 classifiers = [
     "Development Status :: 3 - Alpha",

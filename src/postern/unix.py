@@ -1,6 +1,6 @@
-"""The stream hatch: a raw bidirectional byte stream over the sandbox UDS.
+"""The Unix socket hatch: a raw bidirectional byte stream over the sandbox UDS.
 
-Where `GrpcHatch` grants the guest a set of typed methods, `StreamHatch` gives it
+Where `GrpcHatch` grants the guest a set of typed methods, `UnixSocketHatch` gives it
 **one socket** and nothing else. Per accepted connection a handler you supply
 decides what the guest's bytes are spliced to:
 
@@ -24,9 +24,9 @@ a byte pump reaches a UDS (`postern._stream_connect`, bound into the guest as
 ``$POSTERN_CONNECT``, is that pump).
 
     from postern import Sandbox, SandboxProfile
-    from postern.stream import StreamHatch, git_url, splice_subprocess
+    from postern.unix import UnixSocketHatch, git_url, splice_subprocess
 
-    hatch = StreamHatch(splice_subprocess(['git', 'upload-pack', '/srv/repo.git']), name='repo')
+    hatch = UnixSocketHatch(splice_subprocess(['git', 'upload-pack', '/srv/repo.git']), name='repo')
     sandbox = Sandbox(SandboxProfile(), hatch=hatch)
     sandbox.run(['git', '-c', 'protocol.ext.allow=always', 'clone', git_url('repo'), 'work'])
 
@@ -67,7 +67,7 @@ framing of its own has.
 
 Teardown and its caveats
 ------------------------
-Linux is the only platform postern sandboxes *on* (bubblewrap), but a `StreamHatch`
+Linux is the only platform postern sandboxes *on* (bubblewrap), but a `UnixSocketHatch`
 is host-side and runs anywhere. Teardown signals the command's process *group*,
 because a child the command left behind inherits the guest's socket and would hold
 the connection open after the command is gone. Doing that safely means observing
@@ -387,7 +387,7 @@ class Process:
         A verdict describes *one* connection's command, so the hatch claims one
         before attaching it and refuses one it cannot claim — a handler that caches
         a verdict would otherwise splice a second connection to nothing.
-        `StreamHatch._serve_conn` must forget a verdict it could not claim before it
+        `UnixSocketHatch._serve_conn` must forget a verdict it could not claim before it
         raises: it is another connection's, and the per-connection ``finally`` would
         tear down that connection's command.
         """
@@ -453,7 +453,7 @@ class Process:
     def dispose(self, grace: float) -> None:
         """Terminate, kill and reap the command's process group. Idempotent.
 
-        Idempotence is load-bearing: `StreamHatch.close` disposes of what is in
+        Idempotence is load-bearing: `UnixSocketHatch.close` disposes of what is in
         flight and the per-connection ``finally`` disposes of what it was handed, so
         both may reach the same verdict. A second reaping pass would signal a group
         whose leader had already been waited — a pid the kernel may reuse, and every
@@ -517,7 +517,7 @@ def splice_subprocess(
             ``subprocess.STDOUT`` is refused for that reason, and
             ``subprocess.PIPE`` because nothing reads it, so a command that fills the
             pipe blocks in ``write(2)`` for ever and never exits, pinning the
-            connection's slot until :meth:`StreamHatch.close`.
+            connection's slot until :meth:`UnixSocketHatch.close`.
 
             This covers fd 2 and nothing more. A command that multiplexes its own
             diagnostics onto **stdout** routes around it, and git does: ``git
@@ -557,7 +557,7 @@ def git_url(
     profile: _sandbox.SandboxProfile | None = None,
     python: str | None = None,
 ) -> str:
-    """The ``ext::`` URL a guest uses to reach the stream hatch called ``name``.
+    """The ``ext::`` URL a guest uses to reach the Unix socket hatch called ``name``.
 
     git has no unix-socket transport, but ``ext::`` carries its native protocol over
     an arbitrary command's stdin/stdout, so the bound-in connector reaches the hatch.
@@ -589,7 +589,7 @@ def git_url(
 # --------------------------------------------------------------------------- #
 # The hatch                                                                     #
 # --------------------------------------------------------------------------- #
-class StreamHatch:
+class UnixSocketHatch:
     """Serve a raw bidirectional stream over the sandbox UDS, per-connection.
 
     Conforms to postern's ``Hatch`` protocol (``socket_path`` + ``accepting()``), so
@@ -654,12 +654,12 @@ class StreamHatch:
         self._grace = grace
         self._backlog = backlog
         if socket_path is None:
-            self._dir: str | None = tempfile.mkdtemp(prefix='postern-stream-')
+            self._dir: str | None = tempfile.mkdtemp(prefix='postern-unix-')
             self._path = os.path.join(self._dir, 'hatch.sock')
         else:
             self._dir = None
             self._path = os.fspath(socket_path)
-        self._pool = futures.ThreadPoolExecutor(max_workers=max_conns, thread_name_prefix='postern-stream')
+        self._pool = futures.ThreadPoolExecutor(max_workers=max_conns, thread_name_prefix='postern-unix')
         self._slots = threading.Semaphore(max_conns)
         self._srv: socket.socket | None = None
         self._started = False
@@ -694,7 +694,7 @@ class StreamHatch:
         down for good, so construct a new hatch rather than restarting this one.
         """
         if self._closed:
-            raise RuntimeError('this StreamHatch is closed; close() is terminal — construct a new one')
+            raise RuntimeError('this UnixSocketHatch is closed; close() is terminal — construct a new one')
         if self._started:
             return
         self._clear_stale_socket()
@@ -710,8 +710,8 @@ class StreamHatch:
         self._srv = srv
         self._started = True
         self._accepting = True
-        threading.Thread(target=self._accept_loop, args=(srv,), daemon=True, name='postern-stream-accept').start()
-        log.info('stream hatch %s serving at %s', self._name, self._path)
+        threading.Thread(target=self._accept_loop, args=(srv,), daemon=True, name='postern-unix-accept').start()
+        log.info('Unix socket hatch %s serving at %s', self._name, self._path)
 
     def _clear_stale_socket(self) -> None:
         """Remove a dead socket left where we are about to bind. Nothing else.
@@ -745,7 +745,7 @@ class StreamHatch:
             probe.close()
 
     @contextlib.contextmanager
-    def accepting(self) -> Generator[StreamHatch, None, None]:
+    def accepting(self) -> Generator[UnixSocketHatch, None, None]:
         """Ensure the hatch is serving for the block; it stays up for reuse."""
         self.start()
         yield self
@@ -887,7 +887,7 @@ class StreamHatch:
         if self._dir is not None:
             with contextlib.suppress(OSError):
                 os.rmdir(self._dir)
-        log.info('stream hatch %s at %s stopped', self._name, self._path)
+        log.info('Unix socket hatch %s at %s stopped', self._name, self._path)
 
 
 # --------------------------------------------------------------------------- #
@@ -898,7 +898,7 @@ def _check_stderr(stderr: int | None) -> None:
 
     ``PIPE`` deadlocks: nothing drains it, so a command that fills the 64 KiB pipe
     blocks in ``write(2)`` for ever and never exits, pinning the connection's slot
-    until :meth:`StreamHatch.close`. ``STDOUT`` discloses: stdout *is* the guest's
+    until :meth:`UnixSocketHatch.close`. ``STDOUT`` discloses: stdout *is* the guest's
     socket, so merging fd 2 into it relays the command's diagnostics — which quote
     host state — straight to the guest.
     """
@@ -1253,7 +1253,7 @@ __all__ = [
     'Handler',
     'Process',
     'Stream',
-    'StreamHatch',
+    'UnixSocketHatch',
     'git_url',
     'guest_env_var',
     'guest_socket_path',

@@ -1,5 +1,5 @@
 /*
- * postern-listen: open a guest's forwarded ports, from the host.
+ * postern-listen: open the ports of a guest's TCP socket hatches, from the host.
  *
  * The controller starts this through postern-launch (which closes stray descriptors
  * and makes any uid drop the launch makes), after bwrap has set the sandbox up

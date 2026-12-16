@@ -28,8 +28,8 @@ import time
 
 import pytest
 
-import postern.stream as stream_module
-from postern.stream import Process, Stream, StreamHatch, splice_subprocess
+import postern.unix as unix_module
+from postern.unix import Process, Stream, UnixSocketHatch, splice_subprocess
 
 _DEADLINE = 25.0
 _MIB = 1 << 20
@@ -78,7 +78,7 @@ def _report(tweak, *, argv=None) -> dict:
         assert isinstance(verdict, Process)
         return verdict
 
-    hatch = StreamHatch(handler, name='h', grace=2.0)
+    hatch = UnixSocketHatch(handler, name='h', grace=2.0)
     hatch.start()
     try:
         conn = socket.socket(socket.AF_UNIX)
@@ -234,7 +234,7 @@ def test_a_nonblocking_connection_no_longer_truncates_the_response(tmp_path: pat
         assert isinstance(verdict, Process)
         return verdict
 
-    hatch = StreamHatch(handler, name='t', grace=3.0)
+    hatch = UnixSocketHatch(handler, name='t', grace=3.0)
     hatch.start()
     try:
         conn = socket.socket(socket.AF_UNIX)
@@ -270,7 +270,7 @@ def test_a_receive_timeout_no_longer_breaks_a_slow_request() -> None:
         assert isinstance(verdict, Process)
         return verdict
 
-    hatch = StreamHatch(handler, name='s', grace=2.0)
+    hatch = UnixSocketHatch(handler, name='s', grace=2.0)
     hatch.start()
     try:
         conn = socket.socket(socket.AF_UNIX)
@@ -304,7 +304,7 @@ def test_read_preamble_reads_without_disturbing_the_handover() -> None:
         assert isinstance(verdict, Process)
         return verdict
 
-    hatch = StreamHatch(handler, name='p', grace=2.0)
+    hatch = UnixSocketHatch(handler, name='p', grace=2.0)
     hatch.start()
     try:
         conn = socket.socket(socket.AF_UNIX)
@@ -349,7 +349,7 @@ def test_read_preamble_is_bounded_and_leaves_the_socket_blocking() -> None:
         flags.append(fcntl.fcntl(stream.conn.fileno(), fcntl.F_GETFL))
         # No verdict: an implicit None is the refusal.
 
-    hatch = StreamHatch(handler, name='b', grace=1.0)
+    hatch = UnixSocketHatch(handler, name='b', grace=1.0)
     hatch.start()
     try:
         conn = socket.socket(socket.AF_UNIX)
@@ -390,7 +390,7 @@ def test_an_adopted_popen_on_an_abnormal_connection_is_refused_and_reaped() -> N
         verdicts.append(verdict)
         return verdict
 
-    hatch = StreamHatch(handler, name='a', grace=1.0)
+    hatch = UnixSocketHatch(handler, name='a', grace=1.0)
     hatch.start()
     try:
         conn = socket.socket(socket.AF_UNIX)
@@ -425,7 +425,7 @@ def test_an_adopted_popen_on_a_clean_connection_still_works() -> None:
         )
         return Process.from_popen(proc)
 
-    hatch = StreamHatch(handler, name='k', grace=2.0)
+    hatch = UnixSocketHatch(handler, name='k', grace=2.0)
     hatch.start()
     try:
         conn = socket.socket(socket.AF_UNIX)
@@ -471,9 +471,9 @@ def test_the_tests_would_notice_if_normalisation_stopped_happening(monkeypatch: 
 
     Guards the cases above against passing vacuously: one flag and one socket
     option, which between them cover both halves of
-    :func:`postern.stream._normalise_stdio`.
+    :func:`postern.unix._normalise_stdio`.
     """
-    monkeypatch.setattr(stream_module, '_normalise_stdio', lambda _conn: None)
+    monkeypatch.setattr(unix_module, '_normalise_stdio', lambda _conn: None)
     seen = _report(lambda conn: conn.settimeout(2.0))
     assert seen['fl'] & os.O_NONBLOCK, 'O_NONBLOCK is not reaching the child even unnormalised'
     seen = _report(lambda conn: conn.setsockopt(socket.SOL_SOCKET, socket.SO_RCVTIMEO, _timeval(2)))

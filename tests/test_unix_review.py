@@ -1,4 +1,4 @@
-"""Stream-hatch regressions, grouped by cause rather than by symptom."""
+"""Unix socket hatch regressions, grouped by cause rather than by symptom."""
 
 from __future__ import annotations
 
@@ -15,13 +15,13 @@ import time
 
 import pytest
 
-import postern.stream as stream_module
+import postern.unix as unix_module
 from postern import Sandbox, SandboxProfile
 from postern._sandbox import GUEST_CONNECT
-from postern.stream import (
+from postern.unix import (
     Process,
     Stream,
-    StreamHatch,
+    UnixSocketHatch,
     git_url,
     splice_subprocess,
 )
@@ -39,7 +39,7 @@ def _wait_until(pred, timeout: float = 20.0) -> bool:
 
 
 @contextlib.contextmanager
-def _serving(hatch: StreamHatch):
+def _serving(hatch: UnixSocketHatch):
     hatch.start()
     try:
         yield hatch
@@ -64,7 +64,7 @@ def _is_zombie(pid: int) -> bool:
     return out.startswith('Z')
 
 
-def _dial(hatch: StreamHatch, timeout: float = 20.0) -> socket.socket:
+def _dial(hatch: UnixSocketHatch, timeout: float = 20.0) -> socket.socket:
     conn = socket.socket(socket.AF_UNIX)
     conn.settimeout(timeout)
     conn.connect(hatch.socket_path)
@@ -83,7 +83,7 @@ def test_response_survives_a_command_that_closes_stdin_first(tmp_path: pathlib.P
     big = tmp_path / 'big'
     big.write_bytes(b'A' * (4 * _MIB))
     argv = ['sh', '-c', f'exec 0</dev/null; exec cat {big}']
-    with _serving(StreamHatch(splice_subprocess(argv), name='t', grace=2.0)) as hatch:
+    with _serving(UnixSocketHatch(splice_subprocess(argv), name='t', grace=2.0)) as hatch:
         conn = _dial(hatch)
         stop = threading.Event()
 
@@ -135,7 +135,7 @@ def test_no_signal_is_ever_sent_to_an_already_reaped_group() -> None:
 
     os.killpg = spy
     try:
-        with _serving(StreamHatch(handler, name='k', grace=1.0)) as hatch:
+        with _serving(UnixSocketHatch(handler, name='k', grace=1.0)) as hatch:
             conn = _dial(hatch)
             conn.sendall(b'ping\n')
             assert conn.recv(64) == b'ping\n'
@@ -155,7 +155,7 @@ def test_no_signal_is_ever_sent_to_an_already_reaped_group() -> None:
 # Lifecycle                                                                    #
 # --------------------------------------------------------------------------- #
 def test_close_is_terminal_and_idempotent() -> None:
-    hatch = StreamHatch(splice_subprocess(['cat']), name='c', max_conns=1, grace=0.5)
+    hatch = UnixSocketHatch(splice_subprocess(['cat']), name='c', max_conns=1, grace=0.5)
     hatch.start()
     hatch.close()
     hatch.close()  # must not inflate the slot semaphore
@@ -167,7 +167,7 @@ def test_close_is_terminal_and_idempotent() -> None:
 
 
 def test_close_on_a_never_started_hatch_does_not_inflate_slots() -> None:
-    hatch = StreamHatch(splice_subprocess(['cat']), name='n', max_conns=1)
+    hatch = UnixSocketHatch(splice_subprocess(['cat']), name='n', max_conns=1)
     hatch.close()
     assert hatch._slots._value == 1
 
@@ -180,10 +180,10 @@ def test_a_caller_supplied_socket_path_is_never_unlinked_unbound() -> None:
     other.bind(str(victim))
     other.listen(1)
     try:
-        hatch = StreamHatch(splice_subprocess(['cat']), name='v', socket_path=str(victim))
+        hatch = UnixSocketHatch(splice_subprocess(['cat']), name='v', socket_path=str(victim))
         hatch.close()  # never started, so it bound nothing
         assert victim.exists(), 'close() unlinked a socket this hatch never bound'
-        hatch2 = StreamHatch(splice_subprocess(['cat']), name='v', socket_path=str(victim))
+        hatch2 = UnixSocketHatch(splice_subprocess(['cat']), name='v', socket_path=str(victim))
         with pytest.raises(OSError, match='ddress already in use'):
             hatch2.start()
         assert victim.exists(), 'start() unlinked a live socket it did not own'
@@ -210,14 +210,14 @@ def test_grace_zero_still_reaps() -> None:
         return verdict
 
     graces: list[float] = []
-    real_reap = stream_module._reap
+    real_reap = unix_module._reap
 
     def spy(proc: subprocess.Popen[bytes], grace: float, pgid: int | None = None) -> None:
         graces.append(grace)
         real_reap(proc, grace, pgid)
 
-    stream_module._reap = spy
-    hatch = StreamHatch(handler, name='z', max_conns=6, grace=0.0)
+    unix_module._reap = spy
+    hatch = UnixSocketHatch(handler, name='z', max_conns=6, grace=0.0)
     hatch.start()
     conns = []
     try:
@@ -228,7 +228,7 @@ def test_grace_zero_still_reaps() -> None:
         )
     finally:
         hatch.close()
-        stream_module._reap = real_reap
+        unix_module._reap = real_reap
         for conn in conns:
             conn.close()
     # The reap must have run at the hatch's grace, not at the contract-rejection
@@ -263,7 +263,7 @@ def test_transient_accept_errors_do_not_retire_the_hatch(monkeypatch: pytest.Mon
     ``start()`` short-circuits for ever and dials pile up in the backlog with no
     diagnostic.
     """
-    hatch = StreamHatch(splice_subprocess(['cat']), name='a', max_conns=2, grace=0.5)
+    hatch = UnixSocketHatch(splice_subprocess(['cat']), name='a', max_conns=2, grace=0.5)
     hatch.start()
     try:
         real_accept = socket.socket.accept
@@ -307,9 +307,9 @@ def test_git_url_takes_its_interpreter_from_the_profile() -> None:
 
 
 def test_the_connector_path_has_one_definition() -> None:
-    """`stream.py` must not keep its own copy of the guest connector path."""
-    source = (pathlib.Path(__file__).resolve().parent.parent / 'src' / 'postern' / 'stream.py').read_text()
-    assert '/run/postern/connect.py' not in source, 'stream.py redefines GUEST_CONNECT'
+    """`unix.py` must not keep its own copy of the guest connector path."""
+    source = (pathlib.Path(__file__).resolve().parent.parent / 'src' / 'postern' / 'unix.py').read_text()
+    assert '/run/postern/connect.py' not in source, 'unix.py redefines GUEST_CONNECT'
     assert git_url('x').split()[1] == GUEST_CONNECT
 
 
@@ -375,7 +375,7 @@ def test_connector_moves_bulk_bytes_both_ways() -> None:
     # buffers, both pipe buffers and the command's own queue. 8 MiB clears on a
     # container with generous buffers even on the blocking connector.
     payload = 64 * _MIB
-    with _serving(StreamHatch(splice_subprocess(['cat']), name='d', grace=3.0)) as hatch:
+    with _serving(UnixSocketHatch(splice_subprocess(['cat']), name='d', grace=3.0)) as hatch:
         proc = subprocess.Popen(
             [sys.executable, _CONNECTOR, hatch.socket_path],
             stdin=subprocess.PIPE,
@@ -418,7 +418,7 @@ def test_connector_works_when_stdin_is_not_a_pipe() -> None:
     The sandbox gives entrypoints ``stdin=DEVNULL``, so an in-guest invocation
     inherits it.
     """
-    hatch = StreamHatch(splice_subprocess(['sh', '-c', 'echo HELLO']), name='n', grace=2.0)
+    hatch = UnixSocketHatch(splice_subprocess(['sh', '-c', 'echo HELLO']), name='n', grace=2.0)
     with _serving(hatch), open(os.devnull) as devnull:
         done = subprocess.run(
             [sys.executable, _CONNECTOR, hatch.socket_path],
@@ -453,7 +453,7 @@ def test_the_kernel_propagates_the_commands_disposition() -> None:
     """
 
     def outcome(argv: list[str], payload: bytes, *, half_close: bool) -> str:
-        with _serving(StreamHatch(splice_subprocess(argv), name='d', grace=1.0)) as hatch:
+        with _serving(UnixSocketHatch(splice_subprocess(argv), name='d', grace=1.0)) as hatch:
             conn = _dial(hatch)
             with contextlib.suppress(OSError):
                 conn.sendall(payload)

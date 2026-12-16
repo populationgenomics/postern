@@ -1,14 +1,14 @@
-"""In-sandbox connector for a stream hatch: splice this process's stdio to the UDS.
+"""In-sandbox connector for a Unix socket hatch: splice this process's stdio to the UDS.
 
 Runs *inside* the sandbox (stdlib-only, no import of the postern package). It is
-the guest-side half of `postern.stream.StreamHatch`: a dumb byte pump with no
+the guest-side half of `postern.unix.UnixSocketHatch`: a dumb byte pump with no
 policy of its own, every decision having been made host-side. Bound in under
-``/run/postern`` and named by ``$POSTERN_CONNECT`` whenever a stream hatch is
+``/run/postern`` and named by ``$POSTERN_CONNECT`` whenever a Unix socket hatch is
 configured; it takes the guest socket path as its one argument:
 
     git -c protocol.ext.allow=always clone 'ext::python3 $POSTERN_CONNECT /run/postern/git.sock'
 
-It exists because the protocols a stream hatch carries reach a *byte stream*, not
+It exists because the protocols a Unix socket hatch carries reach a *byte stream*, not
 a socket: git's native wire protocol runs over an ``ext::`` helper's stdin/stdout,
 so something has to carry that conversation to the one file descriptor that
 pierces the empty netns. Nothing is sent ahead of the payload — no service name,
