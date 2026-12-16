@@ -187,6 +187,27 @@ def test_closing_a_receiver_ends_a_receive_waiting_on_it(tmp_path: pathlib.Path)
         assert [type(exc) for exc in raised] == [OSError]
 
 
+def test_a_receiver_closed_as_a_handoff_is_taken_raises_and_keeps_no_listener(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+):
+    take = handlers._take
+
+    def take_then_close(control: socket.socket) -> Handoff:
+        handoff = take(control)
+        receiver.close()
+        return handoff
+
+    monkeypatch.setattr(handlers, '_take', take_then_close)
+    with Receiver(tmp_path / 'h.sock') as receiver:
+        listener = socket.create_server(('127.0.0.1', 0))
+        port = listener.getsockname()[1]
+        with _launch(receiver, listener):
+            with pytest.raises(OSError, match='the receiver was closed'):
+                receiver.receive()
+            with pytest.raises(ConnectionRefusedError):
+                socket.create_connection(('127.0.0.1', port), timeout=5)
+
+
 def test_closing_a_receiver_ends_a_receive_waiting_on_a_silent_connection(tmp_path: pathlib.Path):
     with (
         Receiver(tmp_path / 'h.sock') as receiver,

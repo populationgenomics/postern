@@ -393,6 +393,10 @@ class Receiver:
         finally:
             with self._lock:
                 self._taking.discard(control)
+                closed = self._closing
+        if closed:
+            handoff.close()  # close() shut its control connection down, so it would read as a launch that had ended
+            raise OSError(errno.EBADF, 'the receiver was closed')
         return handoff
 
     def _accept(self) -> socket.socket:
