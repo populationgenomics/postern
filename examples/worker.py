@@ -66,14 +66,11 @@ def main() -> int:
 
     hatch = GrpcHatch(allowlist={'/greeter.Greeter/SayHello'})
     hatch.add_servicer(greeter_pb2_grpc.add_GreeterServicer_to_server, Greeter())
-    try:
-        with Sandbox(profile, hatch=hatch) as sandbox, sandbox.start_python(_GUEST) as process:
-            # From here a SIGTERM stops the guest gracefully instead, and the
-            # controller reports what it printed on its way out.
-            signal.signal(signal.SIGTERM, lambda *_: process.terminate(grace=_STOP_GRACE_S))
-            result = process.communicate(timeout=120)
-    finally:
-        hatch.close()
+    with Sandbox(profile, hatch=hatch) as sandbox, sandbox.start_python(_GUEST) as process:
+        # From here a SIGTERM stops the guest gracefully instead, and the
+        # controller reports what it printed on its way out.
+        signal.signal(signal.SIGTERM, lambda *_: process.terminate(grace=_STOP_GRACE_S))
+        result = process.communicate(timeout=120)
     print(result.stdout)
     print(result.stderr.strip())
     if process.terminated and not result.timed_out:

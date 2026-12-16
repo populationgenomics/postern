@@ -351,7 +351,7 @@ def test_a_legitimate_hatch_set_is_still_accepted() -> None:
         SandboxProfile(),
         hatch=[_FakeHatch(None, _FAKE_A), _FakeHatch('x', _FAKE_B), _FakeHatch('y', _FAKE_C)],  # type: ignore[arg-type]
     )
-    _binds, env = sandbox._hatch_wiring()
+    _binds, env = sandbox._hatch_wiring([_FAKE_A, _FAKE_B, _FAKE_C])
     assert env == {
         'POSTERN_HATCH': '/run/postern/hatch.sock',
         'POSTERN_HATCH_X': '/run/postern/x.sock',

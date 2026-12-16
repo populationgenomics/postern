@@ -8,9 +8,12 @@ import json
 import os
 import pathlib
 import shutil
+import socket
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
 from collections.abc import Iterator
 
 import pytest
@@ -307,3 +310,65 @@ def test_built_binaries_are_reachable_whatever_the_umask(tmp_path):
         os.umask(old)
     for path in (built, *built.iterdir()):
         assert path.stat().st_mode & 0o7777 == 0o755, path
+
+
+class _TokenHatch:
+    """A hatch served per launch that answers each connection with the launch's token."""
+
+    def __init__(self) -> None:
+        self.served_at = ''
+
+    @contextlib.contextmanager
+    def serving(self, socket_path: str, launch_token: bytes) -> Iterator[None]:
+        self.served_at = socket_path
+        with socket.socket(socket.AF_UNIX) as listener:
+            listener.bind(socket_path)
+            listener.listen()
+            listener.settimeout(0.05)
+            ended = threading.Event()
+            answering = threading.Thread(target=self._answer, args=(listener, launch_token, ended))
+            answering.start()
+            try:
+                yield
+            finally:
+                ended.set()
+                answering.join()
+                os.unlink(socket_path)
+
+    @staticmethod
+    def _answer(listener: socket.socket, launch_token: bytes, ended: threading.Event) -> None:
+        while not ended.is_set():
+            try:
+                conn, _ = listener.accept()
+            except TimeoutError:
+                continue
+            with conn:
+                conn.sendall(launch_token)
+
+
+_ASK_THE_HATCH = (
+    'import os, socket\n'
+    'with socket.socket(socket.AF_UNIX) as conn:\n'
+    "    conn.connect(os.environ['POSTERN_HATCH'])\n"
+    '    print(conn.recv(64).decode())\n'
+)
+
+
+@pytest.mark.parametrize('host_uid', [None, pytest.param(65534, marks=requires_root)], ids=['no-drop', 'uid-drop'])
+@pytest.mark.usefixtures('reachable_init')
+def test_a_guest_reaches_a_hatch_served_for_its_launch_on_a_socket_only_its_uid_can_open(host_uid):
+    hatch = _TokenHatch()
+    guest_host_uid = os.geteuid() if host_uid is None else host_uid
+    with (
+        Sandbox(SandboxProfile(host_uid=host_uid), hatch=hatch) as sandbox,
+        sandbox.start(['python3', '-c', _ASK_THE_HATCH], launch_token=b'launch-7') as process,
+    ):
+        directory = os.path.dirname(hatch.served_at)
+        bound, held = os.stat(hatch.served_at), os.stat(directory)
+        result = process.communicate(timeout=30)
+    assert result.ok, result.stderr
+    assert result.stdout.strip() == 'launch-7'
+    assert (bound.st_uid, stat.S_IMODE(bound.st_mode)) == (guest_host_uid, 0o600)
+    # Traversable by others only where bwrap, at another uid than the controller, has to traverse it.
+    assert (held.st_uid, stat.S_IMODE(held.st_mode)) == (os.geteuid(), 0o700 if host_uid is None else 0o711)
+    assert not os.path.exists(directory)

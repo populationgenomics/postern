@@ -49,15 +49,27 @@ gates the host opens.
   host serves, the guest's only kind of channel to the outside. The security
   boundary is not a permission flag but *what the hatch exposes*. Three kinds.
   `GrpcHatch` and `UnixSocketHatch` are Unix sockets the Sandbox binds in, given
-  as `hatch=`: adapters of the `Hatch` `Protocol` (`socket_path`,
-  `accepting()`). `TcpSocketHatch` is a TCP port on the guest's loopback, given
-  as `forwards=`.
+  as `hatch=`. A `GrpcHatch` is a `LaunchHatch`: configuration, served afresh
+  for each launch (`serving(socket_path, launch_token)`). A `UnixSocketHatch`
+  is a `Hatch`: it serves every launch on one socket of its own
+  (`socket_path`, `accepting()`). `TcpSocketHatch` is a TCP port on the guest's
+  loopback, given as `forwards=`.
 
 - **GrpcHatch** — the gRPC adapter of the Hatch seam. Serves host-provided
-  servicers over the sandbox's Unix domain socket, gated by a method
+  servicers over a Unix domain socket bound into the sandbox, gated by a method
   **allowlist**. The servicer runs in the controller; the guest calls
-  it with a generated stub over `unix:$POSTERN_HATCH`. Requires the `grpc`
-  extra.
+  it with a generated stub over `unix:$POSTERN_HATCH`. Configuration only: each
+  launch gets a `grpc.Server`, listener and thread pool of its own, which its
+  **Process** stops, waiting up to 5 seconds for the servicer methods still
+  running. A servicer is one object for every launch, or made per
+  launch by a factory called with the launch token. Requires the `grpc` extra.
+
+- **Socket directory** — where the sockets of the hatches served per launch are
+  bound: one directory per launch under `TMPDIR`, the controller's, mode 0700.
+  Each socket in it is `<name>.sock`, mode 0600 and owned by the guest's **host
+  uid**, and bound into the guest read-only. Only when bwrap drops to another
+  uid is the directory opened to traversal (0711), once its sockets are
+  restricted. Removed when the launch's **Process** is closed.
 
 - **UnixSocketHatch** — the raw-stream adapter of the Hatch seam. One socket per
   resource; per accepted connection a handler decides whether its bytes are

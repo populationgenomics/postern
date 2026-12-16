@@ -7,8 +7,8 @@ base system directories plus one writable workspace, `--cap-drop ALL`,
 init, PID 1 of its namespace: the static C init installed with postern, which
 adds the ``RLIMIT_NPROC`` fork-bomb backstop and reaps the guest's orphans. The
 guest's only channels to the outside are
-the `Hatch` sockets the caller binds in and the `postern.tcp.TcpSocketHatch`
-ports it serves from the host.
+the `Hatch` and `LaunchHatch` sockets the caller binds in and the
+`postern.tcp.TcpSocketHatch` ports it serves from the host.
 
 The base system directories come from the host by default, or from a curated
 ``rootfs`` directory assembled at image-build time, which hides the host userland
@@ -25,6 +25,7 @@ import asyncio
 import collections.abc
 import contextlib
 import dataclasses
+import errno
 import functools
 import json
 import os
@@ -96,10 +97,10 @@ _PROC_RO_PATHS = (
 
 
 class Hatch(typing.Protocol):
-    """What `Sandbox` needs of a hatch: a UDS path and a serving context.
+    """A hatch that serves every launch on one socket of its own: a UDS path and a serving context.
 
-    Two optional attributes steer the wiring; a hatch declaring neither is the
-    unnamed singleton.
+    Two optional attributes steer the wiring of this and of a `LaunchHatch`; a
+    hatch declaring neither is the unnamed singleton.
 
     * ``guest_name`` — bind at ``/run/postern/<name>.sock`` and export
       ``$POSTERN_HATCH_<NAME>`` rather than the single ``$POSTERN_HATCH``, which is
@@ -112,6 +113,27 @@ class Hatch(typing.Protocol):
     def socket_path(self) -> str: ...
 
     def accepting(self) -> contextlib.AbstractContextManager[typing.Any]: ...
+
+
+class LaunchHatch(typing.Protocol):
+    """A hatch served afresh for each launch, on a socket `Sandbox` places and restricts.
+
+    It holds configuration and no listener, so one object serves any number of
+    launches at once.
+    """
+
+    def serving(self, socket_path: str, launch_token: bytes) -> contextlib.AbstractContextManager[object]:
+        """Bind ``socket_path`` and serve the launch for the block, removing the socket on the way out.
+
+        ``socket_path`` is in a directory only the controller can enter. The socket's
+        mode and owner are the caller's to set once the block is entered.
+        """
+        ...
+
+
+def _per_launch(hatch: Hatch | LaunchHatch) -> LaunchHatch | None:
+    """``hatch`` if it is served per launch, else None."""
+    return typing.cast('LaunchHatch', hatch) if callable(getattr(hatch, 'serving', None)) else None
 
 
 def validate_guest_name(name: str) -> str:
@@ -145,18 +167,18 @@ def guest_env_var(name: str) -> str:
     return f'POSTERN_HATCH_{validate_guest_name(name).upper()}'
 
 
-def _guest_name(hatch: Hatch) -> str | None:
+def _guest_name(hatch: Hatch | LaunchHatch) -> str | None:
     """A named hatch's name, or None for the unnamed singleton."""
     name = getattr(hatch, 'guest_name', None)
     return validate_guest_name(name) if name is not None else None
 
 
-def _wants_connector(hatch: Hatch) -> bool:
+def _wants_connector(hatch: Hatch | LaunchHatch) -> bool:
     """Whether ``hatch``'s guest side needs the stdio↔UDS connector bound in."""
     return bool(getattr(hatch, 'guest_connector', False))
 
 
-def _hatch_paths(hatch: Hatch) -> tuple[str, str]:
+def _hatch_paths(hatch: Hatch | LaunchHatch) -> tuple[str, str]:
     """The ``(guest socket path, guest env var)`` pair for one hatch.
 
     The single place a hatch's guest-side contract is decided.
@@ -1111,11 +1133,15 @@ def _discard_started(future: asyncio.Future[_process.Process]) -> None:
 
 
 class Sandbox:
-    """A hardened bubblewrap sandbox with optional :class:`Hatch` channels.
+    """A hardened bubblewrap sandbox with optional :class:`Hatch` and :class:`LaunchHatch` channels.
 
     ``hatch`` takes one hatch or a sequence, and defaults to none (no channel is
     opened). At most one *unnamed* hatch, since that one owns a fixed guest socket
-    path and environment variable.
+    path and environment variable. A :class:`LaunchHatch` is served afresh for
+    each launch, from before the guest's command starts until the launch's
+    :class:`~postern.Process` is closed, on a socket in a directory made for that
+    launch: the socket is mode 0600 and owned by the guest's host uid, and the
+    directory is the controller's.
 
     ``forwards`` lists the TCP ports served in the guest by handlers on the host
     (:mod:`postern.handlers`). Every launch opens each port from the host and hands
@@ -1127,16 +1153,16 @@ class Sandbox:
         self,
         profile: SandboxProfile | None = None,
         *,
-        hatch: Hatch | collections.abc.Sequence[Hatch] | None = None,
+        hatch: Hatch | LaunchHatch | collections.abc.Sequence[Hatch | LaunchHatch] | None = None,
         forwards: collections.abc.Sequence[tcp.TcpSocketHatch] = (),
     ) -> None:
         self._profile = profile or SandboxProfile()
         if hatch is None:
-            self._hatches: list[Hatch] = []
+            self._hatches: list[Hatch | LaunchHatch] = []
         elif isinstance(hatch, (list, tuple)):
             self._hatches = list(hatch)
         else:
-            self._hatches = [typing.cast('Hatch', hatch)]
+            self._hatches = [typing.cast('Hatch | LaunchHatch', hatch)]
         self._check_hatches()
         self._forwards = _checked_forwards(forwards)
         _check_host_ids(self._profile)
@@ -1154,11 +1180,13 @@ class Sandbox:
 
         Checked on the *derived* artefacts rather than the names, because distinct
         names still collide once derived, and each collision is a silent capability
-        swap: ``GrpcHatch()`` and ``UnixSocketHatch(name='hatch')`` both land on
+        swap: a ``GrpcHatch`` and ``UnixSocketHatch(name='hatch')`` both land on
         ``/run/postern/hatch.sock`` where the later bind shadows the earlier;
         ``.upper()`` collides ``repo`` and ``REPO`` on ``POSTERN_HATCH_REPO``; and
         one ``socket_path`` shared by two hatches aliases whichever ``start()``
-        bound last. The unnamed hatch is capped at one for the same reason.
+        bound last. The unnamed hatch is capped at one for the same reason. A
+        hatch served per launch has no host path to share: its socket is named
+        for its guest socket, in the launch's own directory.
 
         Raises:
             ValueError: On a second unnamed hatch, or any derived collision.
@@ -1168,14 +1196,20 @@ class Sandbox:
         for label, derive in (
             ('guest socket paths', lambda h: _hatch_paths(h)[0]),
             ('guest environment variables', lambda h: _hatch_paths(h)[1]),
-            ('host socket paths', lambda h: os.fspath(h.socket_path)),
         ):
-            self._reject_duplicates(label, derive)
+            self._reject_duplicates(self._hatches, label, derive)
+        shared = [typing.cast('Hatch', h) for h in self._hatches if _per_launch(h) is None]
+        self._reject_duplicates(shared, 'host socket paths', lambda h: os.fspath(typing.cast('Hatch', h).socket_path))
 
-    def _reject_duplicates(self, label: str, derive: collections.abc.Callable[[Hatch], str]) -> None:
-        """Raise if two configured hatches derive the same value."""
+    @staticmethod
+    def _reject_duplicates(
+        hatches: collections.abc.Sequence[Hatch | LaunchHatch],
+        label: str,
+        derive: collections.abc.Callable[[Hatch | LaunchHatch], str],
+    ) -> None:
+        """Raise if two of ``hatches`` derive the same value."""
         seen: dict[str, list[str]] = {}
-        for hatch in self._hatches:
+        for hatch in hatches:
             name = _guest_name(hatch)
             seen.setdefault(derive(hatch), []).append('<unnamed>' if name is None else name)
         clashes = {value: names for value, names in seen.items() if len(names) > 1}
@@ -1183,15 +1217,71 @@ class Sandbox:
             detail = '; '.join(f'{value!r} <- {sorted(names)}' for value, names in sorted(clashes.items()))
             raise ValueError(f'hatches must not share {label}: {detail}')
 
-    def _hatch_wiring(self) -> tuple[list[str], dict[str, str]]:
-        """The bwrap binds and guest env for every configured hatch (no serving yet)."""
+    def _serve_hatches(self, resources: contextlib.ExitStack, launch_token: bytes) -> list[str]:
+        """Start every hatch serving one launch, and say where each one's socket is on the host.
+
+        A hatch served per launch binds in a directory made for the launch, mode
+        0700 and the controller's. Each socket there is then made mode 0600 and
+        owned by the guest's host uid, the one uid that must connect to it. Only
+        once every socket is restricted is the directory opened to traversal, and
+        only when bwrap runs at another uid than the controller and so has to
+        traverse it; the sockets are not listed to it, and their modes guard them.
+
+        Args:
+            resources: Takes each serving context and the directory's removal, so
+                closing it stops the hatches and then removes the directory.
+            launch_token: Given to each hatch served per launch.
+
+        Returns:
+            The host path of each hatch's socket, in the order of the hatches.
+
+        Raises:
+            OSError: If a socket's path in the launch's directory would not fit in
+                a ``sockaddr_un``, as under a deep ``TMPDIR``.
+        """
+        drop_to = self._profile.host_uid  # set only under a root controller, whose bwrap then runs at it
+        directory: str | None = None
+        sockets: list[str] = []
+        for hatch in self._hatches:
+            per_launch = _per_launch(hatch)
+            if per_launch is None:
+                shared = typing.cast('Hatch', hatch)
+                resources.enter_context(shared.accepting())
+                sockets.append(os.fspath(shared.socket_path))
+                continue
+            if directory is None:
+                directory = tempfile.mkdtemp(prefix='postern-')  # mode 0700
+                resources.callback(shutil.rmtree, directory, ignore_errors=True)
+            path = os.path.join(directory, os.path.basename(_hatch_paths(hatch)[0]))
+            if len(os.fsencode(path)) >= _SUN_PATH_MAX:
+                raise OSError(
+                    errno.ENAMETOOLONG,
+                    f'a hatch socket path must fit in {_SUN_PATH_MAX} bytes; '
+                    f'point TMPDIR at a shorter directory than {os.path.dirname(directory)}',
+                    path,
+                )
+            resources.enter_context(per_launch.serving(path, launch_token))
+            os.chmod(path, 0o600)
+            if drop_to is not None:
+                os.chown(path, drop_to, -1)
+            sockets.append(path)
+        if directory is not None and drop_to is not None:
+            os.chmod(directory, 0o711)  # noqa: S103 — traversal only, for a bwrap at host_uid
+        return sockets
+
+    def _hatch_wiring(self, sockets: collections.abc.Sequence[str]) -> tuple[list[str], dict[str, str]]:
+        """The bwrap binds and guest env for every configured hatch.
+
+        Args:
+            sockets: Each hatch's socket on the host, as :meth:`_serve_hatches` returns them.
+        """
         binds: list[str] = []
         env: dict[str, str] = {}
-        for hatch in self._hatches:
+        for hatch, socket_path in zip(self._hatches, sockets, strict=True):
             guest_path, env_var = _hatch_paths(hatch)
             # Read-only: connect() writes nothing to the mount, and a guest whose kernel uid
             # owns the socket could otherwise chmod or chown it.
-            binds += ['--ro-bind', hatch.socket_path, guest_path]
+            binds += ['--ro-bind', socket_path, guest_path]
             env[env_var] = guest_path
         if any(_wants_connector(h) for h in self._hatches):
             binds += ['--ro-bind', _CONNECT_SRC, GUEST_CONNECT]
@@ -1351,23 +1441,25 @@ class Sandbox:
                 (:meth:`run_python`); ``None`` for an arbitrary program, which reads
                 its own input.
             launch_token: What each TCP socket hatch's handler receives with this launch's
-                listener (`handlers.Handoff.token`).
+                listener (`handlers.Handoff.token`), and what each hatch served
+                per launch is served with.
 
         Returns:
             The running process, which owns the hatches' serving contexts.
 
         Raises:
             IsolationError: If there is no guest init to launch.
+            OSError: If a per-launch hatch's socket path would not fit in a
+                ``sockaddr_un``, as under a deep ``TMPDIR``.
             TypeError: If ``launch_token`` is not bytes.
             ValueError: If ``launch_token`` is longer than `handlers.MAX_TOKEN`.
         """
         handlers.check_token(launch_token)
-        binds, env = self._hatch_wiring()
         # Under --clearenv, guest code reading os.environ['POSTERN_HATCH'] would
         # raise KeyError with no hatch configured; seed it empty instead.
-        env = {'POSTERN_HATCH': '', **env}
+        env = {'POSTERN_HATCH': ''}
         as_bytes = str(self._profile.rlimit_as or 0)
-        binds += ['--ro-bind', self._init_path(), _GUEST_INIT]
+        binds = ['--ro-bind', self._init_path(), _GUEST_INIT]
         if code is not None:
             # The shim applies RLIMIT_AS once its interpreter is up, so the init must not.
             binds += ['--ro-bind', _SHIM_SRC, _GUEST_SHIM]
@@ -1377,12 +1469,17 @@ class Sandbox:
         entrypoint = [_GUEST_INIT, *limits, '--', *work_argv]
         stack = contextlib.ExitStack()
         try:
-            for hatch in self._hatches:
-                stack.enter_context(hatch.accepting())
+            hatch_binds, hatch_env = self._hatch_wiring(self._serve_hatches(stack, launch_token))
         except BaseException:
             stack.close()
             raise
-        return self._start(entrypoint, resources=stack, setenv=env, extra_binds=binds, launch_token=launch_token)
+        return self._start(
+            entrypoint,
+            resources=stack,
+            setenv={**env, **hatch_env},
+            extra_binds=hatch_binds + binds,
+            launch_token=launch_token,
+        )
 
     def run(
         self, argv: list[str], *, timeout: float = 60, max_output: int | None = None, launch_token: bytes = b''
@@ -1394,15 +1491,16 @@ class Sandbox:
         ``RLIMIT_AS`` across the exec, has its orphaned descendants reaped, and is
         not PID 1 itself. It needs no interpreter in the sandbox.
 
-        Every configured :class:`Hatch` is bound and served: the socket is a file at
+        Every configured hatch is bound and served: the socket is a file at
         ``$POSTERN_HATCH``/``$POSTERN_HATCH_<NAME>``, so ``argv`` reaches it with no
         in-guest relay.
 
-        With ``forwards``, each handler receives this launch's listener with
-        ``launch_token``, at most `handlers.MAX_TOKEN` bytes, as `handlers.Handoff.token`:
-        a name the caller chose for the launch, so a handler serving several can
-        tell them apart. A sandbox without forwards takes a token and sends it
-        nowhere.
+        ``launch_token``, at most `handlers.MAX_TOKEN` bytes, is a name the caller
+        chose for the launch. With ``forwards``, each handler receives it with
+        this launch's listener, as `handlers.Handoff.token`, so a handler serving
+        several launches can tell them apart. A `postern.grpc.GrpcHatch` calls
+        each servicer factory with it, to make this launch's servicer. A sandbox
+        with neither takes a token and sends it nowhere.
         """
         return self.start(argv, launch_token=launch_token).communicate(timeout, max_output=max_output)
 
@@ -1425,8 +1523,8 @@ class Sandbox:
             timeout: Seconds before the launch is killed.
             max_output: Maximum total bytes of stdout and stderr to buffer. Output
                 beyond this is discarded and result.truncated is set.
-            launch_token: What each TCP socket hatch's handler receives with the launch's
-                listener, as :meth:`run` describes.
+            launch_token: The name the caller chose for the launch, as :meth:`run`
+                describes.
 
         Returns:
             The launch's result.
@@ -1443,7 +1541,7 @@ class Sandbox:
         The init's child execs ``profile.python`` on the shim to run ``code``, and
         the shim applies ``RLIMIT_AS`` once that interpreter is up.
 
-        Each configured :class:`Hatch` binds its own UDS in. The unnamed hatch
+        Each configured hatch binds its own UDS in. The unnamed hatch
         exports its path as ``POSTERN_HATCH``, a named one as
         ``POSTERN_HATCH_<NAME>``; the client library that dials it comes from the
         guest's bound environment.
@@ -1517,7 +1615,9 @@ class Sandbox:
         ``forwards``, the port opener's must too, and the trivial launch forwards
         the ports like any other: each handler's control socket must take a
         connection, and the handler receives one handoff that ends at once, with
-        an empty token.
+        an empty token. It serves the hatches like any other too: a
+        `postern.grpc.GrpcHatch`'s servicer factories are called, with an empty
+        token.
 
         Raises:
             IsolationError: If ``seccomp`` is disabled in the profile, there is no
