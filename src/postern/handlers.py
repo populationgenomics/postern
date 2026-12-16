@@ -473,13 +473,13 @@ class Receiver:
         ours, theirs = socket.socketpair()
         with theirs:
             try:
-                with ours:  # leaving hangs up on every launch's thread, which ends its launch
-                    while (received := self._receive_one()) is not None:
-                        launches = [thread for thread in launches if thread.is_alive()]
-                        thread = _start_launch(handler, received, theirs)
-                        if thread is not None:
-                            launches.append(thread)
+                while (received := self._receive_one()) is not None:
+                    launches = [thread for thread in launches if thread.is_alive()]
+                    thread = _start_launch(handler, received, theirs)
+                    if thread is not None:
+                        launches.append(thread)
             finally:
+                _hang_up(ours)  # on every launch's thread, which ends its launch
                 for thread in launches:
                     thread.join()
 

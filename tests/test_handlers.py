@@ -598,6 +598,53 @@ def test_closing_a_served_receiver_ends_the_launches_it_was_serving(tmp_path: pa
             assert client.recv(1) == b''
 
 
+def test_closing_a_served_receiver_ends_its_launches_though_a_forked_child_holds_the_descriptors(
+    tmp_path: pathlib.Path,
+):
+    src = str(pathlib.Path(__file__).resolve().parent.parent / 'src')
+    script = (
+        f'import sys; sys.path.insert(0, {src!r})\n'
+        'import os, socket, threading\n'
+        'from postern.handlers import Receiver, handing, on_thread, to_service\n'
+        'held = threading.Event()\n'
+        'def hold(connection, launch_token):\n'
+        '    held.set()\n'
+        '    connection.recv(1)\n'
+        f'receiver = Receiver({str(tmp_path / "h.sock")!r})\n'
+        'serving = threading.Thread(target=receiver.serve, args=(on_thread(hold),), daemon=True)\n'
+        'serving.start()\n'
+        'listener = socket.create_server(("127.0.0.1", 0))\n'
+        'port = listener.getsockname()[1]\n'
+        'launch = handing(to_service(receiver.path, timeout=5), listener, guest_port=8080)\n'
+        'launch.__enter__()\n'
+        'client = socket.create_connection(("127.0.0.1", port), timeout=5)\n'
+        'assert held.wait(5)\n'
+        'waiting, done = os.pipe()\n'
+        'child = os.fork()\n'
+        'if child == 0:\n'
+        '    os.close(done)\n'
+        '    os.read(waiting, 1)  # holds what it inherited until the service has stopped\n'
+        '    os._exit(0)\n'
+        'os.close(waiting)\n'
+        'receiver.close()\n'
+        'serving.join(10)\n'
+        'print(not serving.is_alive())\n'
+        'sys.stdout.flush()\n'
+        'os.close(done)\n'
+        'os.waitpid(child, 0)\n'
+        'os._exit(0)\n'
+    )
+    out = subprocess.run(
+        [sys.executable, '-W', 'ignore::DeprecationWarning', '-c', script],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == 'True', 'serve() did not return once its receiver was closed'
+
+
 def test_an_exception_a_signal_handler_raises_in_serve_ends_the_launches_and_passes_through(tmp_path: pathlib.Path):
     def stop(_signum: int, _frame: object) -> None:
         raise SystemExit(0)
