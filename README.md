@@ -178,6 +178,16 @@ bwrap itself, so a process-wide reaper (a `SIGCHLD` set to `SIG_IGN`, a
 `waitpid(-1)` loop) makes a run raise `ChildProcessError` rather than report a
 status it never saw.
 
+**A process that forks.** postern starts every bwrap from one long-lived thread:
+`--die-with-parent` follows the thread that started bwrap, not the process. A
+fork (`os.fork()`, or `multiprocessing` with its `fork` start method) copies that
+thread's lock and queue and not the thread, so postern resets them in the child
+(`os.register_at_fork`), and the child launches for itself. The child must not
+touch a launch its parent started: the `Process` there is the parent's guest, and
+closing it kills that guest and raises `ChildProcessError`. Leave the child with
+`os._exit()`, as `multiprocessing` does, so that no `with` block closes one on
+the way out.
+
 **Fail-closed boot check.** Every control is enforced on the launch path: the
 strict `--unshare-*` flags make bwrap abort if it can't create the namespaces,
 apply `--uid`, or drop capabilities, and the seccomp loader refuses an uncovered
