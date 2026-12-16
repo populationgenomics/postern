@@ -11,7 +11,7 @@ The init alone can also go anywhere, for a profile to name:
     python -m postern.build_init /opt/postern-init
 
 then ``SandboxProfile(init='/opt/postern-init')``. The launcher has no such
-option, nor has the port opener: both run on the host as the worker, root
+option, nor has the port opener: both run on the host as the controller, root
 included, so postern runs only its own.
 
 All are static: the init needs nothing from the guest's rootfs, and none needs a

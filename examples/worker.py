@@ -1,11 +1,11 @@
-"""Deployable worker for the Cloud Run recipe (``examples/Dockerfile``).
+"""Deployable controller for the Cloud Run recipe (``examples/Dockerfile``).
 
 Binds the curated guest rootfs the Dockerfile builds at ``/opt/guest-root``, so
-the guest sees none of the worker's userland. The guest code here is a fixed
+the guest sees none of the controller's userland. The guest code here is a fixed
 smoke-test snippet where a real Job would take it from the caller.
 
 Cloud Run stops a task with SIGTERM to this process, then SIGKILL 10 s later. The
-worker passes the SIGTERM on to the guest with :meth:`Process.terminate`, so the
+controller passes the SIGTERM on to the guest with :meth:`Process.terminate`, so the
 guest's own cleanup runs, and exits with status 143.
 """
 
@@ -40,7 +40,7 @@ print('PANDAS:', pd.__version__)
 """
 
 # How long a stopped guest gets to clean up: inside the 10 s Cloud Run allows
-# between its SIGTERM and its SIGKILL, with room left for the worker to exit.
+# between its SIGTERM and its SIGKILL, with room left for the controller to exit.
 _STOP_GRACE_S = 5.0
 _STOPPED = 128 + signal.SIGTERM
 
@@ -69,7 +69,7 @@ def main() -> int:
     try:
         with Sandbox(profile, hatch=hatch) as sandbox, sandbox.start_python(_GUEST) as process:
             # From here a SIGTERM stops the guest gracefully instead, and the
-            # worker reports what it printed on its way out.
+            # controller reports what it printed on its way out.
             signal.signal(signal.SIGTERM, lambda *_: process.terminate(grace=_STOP_GRACE_S))
             result = process.communicate(timeout=120)
     finally:

@@ -49,9 +49,9 @@ and the arguments and results are typed and language-neutral.
   (`--unshare-user`/`--unshare-cgroup`, not `--unshare-all`'s best-effort `-try`
   variants), so a host that can't provide a user namespace is a hard launch
   failure rather than a silent fall-through to a real-root guest.
-  `SandboxProfile(cgroup_namespace=False)` leaves the guest in the worker's
+  `SandboxProfile(cgroup_namespace=False)` leaves the guest in the controller's
   cgroup namespace and never attempts one, for a kernel that has none to give;
-  the guest then reads the worker's cgroup path in `/proc/self/cgroup`;
+  the guest then reads the controller's cgroup path in `/proc/self/cgroup`;
 - **surgical filesystem** — read-only base system dirs + one writable
   `/workspace`; no `/etc`, `/home`, `/root`, or host application code. A launch
   refuses a workspace or hatch socket that is on a cgroupfs or has one mounted
@@ -70,11 +70,13 @@ and the arguments and results are typed and language-neutral.
   below;
 - **non-root guest** — the guest runs as uid/gid `65534` (`nobody`), so it holds
   no capabilities inside its user namespace, and if the userns fails to
-  materialise on a root host it still drops to a non-root real uid
-  (`SandboxProfile(guest_uid=None)` restores the legacy uid-0-in-userns). bwrap
-  maps `--uid` to its *own* real uid, so a root bwrap still gives the guest
-  kernel uid 0; `SandboxProfile(host_uid=…)` opts into running bwrap itself
-  non-root (defense in depth beyond the `/proc/sys` mask) — off by default
+  materialise under a root controller it still drops to a non-root real uid
+  (`SandboxProfile(guest_uid=None)` restores the legacy uid-0-in-userns). That
+  is the guest's uid inside its user namespace. Its uid in the host's namespace
+  (`host_uid`) is bwrap's *own* real uid, which bwrap maps `--uid` to: the
+  controller's by default, so a root controller's guest has kernel uid 0.
+  `SandboxProfile(host_uid=…)` makes a root controller run bwrap at another uid
+  (defense in depth beyond the `/proc/sys` mask) — off by default
   because the deploy must then make every bind source reachable by that uid,
   including the files postern binds from its own install (the init, `run_python`'s
   shim, a stream hatch's connector), which a `0700` home directory above a
@@ -150,7 +152,7 @@ init in at `/run/postern/init`.
 
 ### How bwrap is started
 
-A worker is usually a threaded server, and starting a child from a threaded
+A controller is usually a threaded server, and starting a child from a threaded
 process with `fork` is fragile: the child is a copy of one thread in an address
 space the others were using, and every handler a library registered with
 `pthread_atfork` runs in it before the `exec`. gRPC's handler, for one, starts a
@@ -169,10 +171,10 @@ with no supplementary groups when the profile asks for it (by number: a static
 binary resolving names would load the host's NSS modules), checks the drop cannot
 be undone, and execs bwrap. A failure there raises `IsolationError` with the
 launcher's reason, which it reports on the `--info-fd` pipe before bwrap starts.
-The launcher is never configurable: it runs on the host as the worker, root
+The launcher is never configurable: it runs on the host as the controller, root
 included, so postern runs only the copy installed with its own code.
 
-Two things in the embedding process can defeat this. glibc before 2.24 forks
+Two things in the controller can defeat this. glibc before 2.24 forks
 inside `posix_spawn` itself, so a launch refuses to run on one. And postern reaps
 bwrap itself, so a process-wide reaper (a `SIGCHLD` set to `SIG_IGN`, a
 `waitpid(-1)` loop) makes a run raise `ChildProcessError` rather than report a
@@ -184,7 +186,7 @@ apply `--uid`, or drop capabilities, and the seccomp loader refuses an uncovered
 architecture — so a successful launch *is* the proof, and there is no runtime
 probe. `Sandbox(profile).verify()` triggers one trivial launch at startup so a
 broken platform (no user namespace, gVisor, uncovered arch) raises
-`IsolationError` there rather than on the first request. Call it at worker startup
+`IsolationError` there rather than on the first request. Call it at controller startup
 and refuse to serve if it raises, as `examples/worker.py` does.
 
 ### Streaming and stopping a run
@@ -308,7 +310,7 @@ def serve(handoff):
         while (conn := handoff.accept()) is not None:    # None once the launch ends
             ...                                          # an ordinary TCP connection
 
-# The worker:
+# The controller:
 sandbox = Sandbox(SandboxProfile(), forwards=[PortForward(8080, '/run/files/control.sock')])
 sandbox.run(['curl', 'http://127.0.0.1:8080/x'])
 ```
@@ -325,7 +327,7 @@ on it directly. No byte passes through postern or a relay in the guest. Per laun
    command until postern answers.
 2. postern runs `postern-listen` (`_listen.c`) through `postern-launch`, so at
    the same uid as bwrap, which owns the guest: `/proc/<pid>/ns` is ptrace-gated,
-   and a root worker whose bwrap drops to `host_uid` would otherwise need
+   and a root controller whose bwrap drops to `host_uid` would otherwise need
    `CAP_SYS_PTRACE`. It opens `/proc/<pid>/ns/net`, confirms through the init's
    pidfd (not yet readable, so not exited) that the pid is still the init's, joins
    the user namespace that owns the guest's network namespace (bwrap nests the guest's own inside it, and
@@ -393,11 +395,11 @@ below 1024 needs no capability in the guest: postern-listen binds it as the
 namespace's owner. The listener is dual-stack, so a guest's 127.0.0.1 arrives as
 `::ffff:127.0.0.1`. The handler is a server for untrusted clients, and the control
 socket is its own: anything that can reach it can hand it listeners, so `Receiver`
-makes it mode 0600 and its directory should admit only the worker. Each accepted
+makes it mode 0600 and its directory should admit only the controller. Each accepted
 connection is a descriptor in the handler, and the guest decides how many it opens,
 so bound the connections served per `Handoff`.
 
-Like the launcher, postern-listen runs on the host as the worker and is never
+Like the launcher, postern-listen runs on the host as the controller and is never
 configurable. `verify()` checks its version when forwards are configured, and its
 trivial launch forwards the ports like any launch: it proves at startup that the
 ports open and each handler's control socket takes a connection. Each handler must
@@ -469,7 +471,7 @@ the host's git config alone.
 Guest bytes reach a host-side process only as its **stdin** — never its argv,
 env, cwd, or a dial's destination, all fixed when the hatch is constructed.
 `splice_subprocess` gives the process a fixed minimal `PATH` and a fixed `cwd`
-rather than the worker's, so ambient host state cannot decide what the capability
+rather than the controller's, so ambient host state cannot decide what the capability
 is, and discards its stderr, because a command's diagnostics quote host paths.
 `max_conns` gates *accepting* rather than dispatch: a stream connection is
 long-lived, so a queue of accepted-but-unserved connections would be a queue of
@@ -480,14 +482,14 @@ and then signals its whole process *group*, because a child the command left
 behind inherits the guest's socket and would otherwise hold the connection open
 for ever. Two things bound that:
 
-- *Another reaper in your process voids it.* If the embedding process reaps
+- *Another reaper in your process voids it.* If the controller reaps
   arbitrary children — a supervisor loop calling `waitpid(-1)`, `multiprocessing`,
   an asyncio child watcher, `SIGCHLD` set to `SIG_IGN` — then `Popen` synthesises
   an exit status of `0` on `ECHILD`, which is indistinguishable from a clean exit,
   and the group signal is skipped. Declining is the answer to that ambiguity: the
   foreign reap freed the pid, so signalling anyway could land on a recycled one.
   What leaks is the command's *children*; the worker thread and the slot come
-  back. If your host process has its own reaper, keep the outer
+  back. If your controller has its own reaper, keep the outer
   `Sandbox.run(timeout=...)` short.
 - *A grandchild that calls `setsid()` escapes it*, because it is no longer in the
   group. A shell's `&` child stays and is collected; a daemonising sidecar does
@@ -535,7 +537,7 @@ caller stops it for `start*`.
   exception type and message, so a host bug is not indistinguishable from the
   guest's clean end-of-stream; a reap or dispose that failed and therefore leaked
   a subprocess; closing an unclosed `Workspace` failing; `accept()` failing
-  transiently because the embedding worker is out of descriptors (bounded at
+  transiently because the controller is out of descriptors (bounded at
   `1/_ACCEPT_RETRY_DELAY` = 20 lines/second, and unreachable by the guest). Also a
   gRPC method called that is not on the allowlist: in correct operation the guest
   only calls what the host allowlisted, so it is either a misconfigured allowlist
@@ -579,7 +581,7 @@ there anyway.
 
 - `Sandbox(profile=None, *, hatch=None, forwards=())` — `.run(argv)`, `.run_bash(script, *, shell='bash')`, `.run_python(code)` → `ProcResult(returncode, stdout, stderr, ok)`; `.start(argv)`, `.start_bash(script, *, shell='bash')`, `.start_python(code)` → `Process`, and `await .astart(...)`, `.astart_bash(...)`, `.astart_python(...)` → `AsyncProcess` ([streaming and stopping](#streaming-and-stopping-a-run)); `.verify()` (fail-closed boot check, raises `IsolationError`, as does any launch with no guest init or launcher, whose launcher fails, on a glibc older than 2.24, where pidfds do not work, or whose workspace or hatch socket would bind a cgroupfs in writable, which includes one whose mount table cannot be read or whose workspace or hatch socket cannot be resolved). All three bind and serve every configured hatch, get the identical bwrap profile, and run under the guest init with the same rlimits and orphan reaping ([above](#pid-1-and-the-resource-backstops)); they differ only in what the init's child execs. `hatch` takes one hatch or a sequence, with at most one *unnamed* hatch since that one owns a fixed guest env var. `forwards` takes `PortForward`s with distinct guest ports, at most 64 ([port forwards](#port-forwards)); every run and start method takes `launch_token=b''`, `bytes` of at most `postern.forward.MAX_TOKEN` (256), which each handler receives with the launch's listener; a sandbox without forwards takes one and sends it nowhere.
 - `Process` — `.output()` → iterator of `(stream, bytes)`; `.terminate(*, grace=5.0)`, `.kill()`, `.wait(timeout=None)`, `.communicate(timeout=None)` → `ProcResult`, `.close()`; `.pid`, `.returncode`, `.terminated`; a context manager. `AsyncProcess` is the same run for asyncio: `async for` over `.output()`, `await .wait()`, `await .communicate(timeout=None)`, `await .aclose()`, `async with`.
-- `SandboxProfile(workspace=None, rootfs=None, python='python3', ro_binds=[], required_ro_binds=[], stubs=None, env=..., seccomp=True, cgroup_namespace=True, rlimit_nproc=1024, rlimit_as=None, guest_uid=65534, guest_gid=65534, host_uid=None, host_gid=None, init=None)` and `SandboxProfile.with_venv(venv, **kw)`. `ro_binds=` are `--ro-bind-try` (a missing source is skipped silently); `required_ro_binds=` are `--ro-bind` (a missing source fails the launch), for a bind the guest cannot run without. `host_uid=` runs bwrap itself at a non-root real uid; the deploy must then make every bind source, and the files postern binds from its own install, reachable by it. `init=` names a static C init built by `python -m postern.build_init` ([above](#pid-1-and-the-resource-backstops)); `None` uses the one the Linux wheel carries, and a launch with neither raises `IsolationError`. `verify()` checks the init and the launcher were built from this postern version. `stubs=` injects a dir or list of files at `/run/postern/stubs`, prepended to `PYTHONPATH`. `cgroup_namespace=False` launches without a cgroup namespace, for a kernel that has none ([isolation](#isolation)). `rlimit_nproc=`/`rlimit_as=` are applied by the guest init, so every entrypoint gets them.
+- `SandboxProfile(workspace=None, rootfs=None, python='python3', ro_binds=[], required_ro_binds=[], stubs=None, env=..., seccomp=True, cgroup_namespace=True, rlimit_nproc=1024, rlimit_as=None, guest_uid=65534, guest_gid=65534, host_uid=None, host_gid=None, init=None)` and `SandboxProfile.with_venv(venv, **kw)`. `ro_binds=` are `--ro-bind-try` (a missing source is skipped silently); `required_ro_binds=` are `--ro-bind` (a missing source fails the launch), for a bind the guest cannot run without. `host_uid=` is the uid the guest's processes have in the host's namespace, as `guest_uid=` is theirs in the sandbox's: `None` is the controller's own, and a root controller that sets it runs bwrap at that non-root uid; the deploy must then make every bind source, and the files postern binds from its own install, reachable by it. `init=` names a static C init built by `python -m postern.build_init` ([above](#pid-1-and-the-resource-backstops)); `None` uses the one the Linux wheel carries, and a launch with neither raises `IsolationError`. `verify()` checks the init and the launcher were built from this postern version. `stubs=` injects a dir or list of files at `/run/postern/stubs`, prepended to `PYTHONPATH`. `cgroup_namespace=False` launches without a cgroup namespace, for a kernel that has none ([isolation](#isolation)). `rlimit_nproc=`/`rlimit_as=` are applied by the guest init, so every entrypoint gets them.
 - `postern.grpc.GrpcHatch(allowlist, *, socket_path=None)` — `.add_servicer(register_fn, servicer)`; `with hatch.accepting(): ...`. (`grpc` extra.)
 - `postern.stream.StreamHatch(handler, *, name='stream', socket_path=None, max_conns=8, backlog=64, grace=5.0)` — a raw bidirectional byte stream over the sandbox UDS, reached as a plain file at `$POSTERN_HATCH_<NAME>`, so `run()` works and not only `run_python()`. Named, so several coexist: one socket per resource. Stdlib-only. `with hatch.accepting(): ...`, and `close()` is terminal as `GrpcHatch`'s is.
   - `handler(stream) -> Process | None`: return `Process(argv, cwd=None, env=None, stderr=DEVNULL)` to hand the connection to a subprocess as its stdio, or `None` to refuse. The hatch spawns it, so the descriptor is in ordinary-stdio shape (blocking, no signal-driven I/O, no socket timeouts) before there is a child to race.
@@ -638,13 +640,13 @@ For a Cloud Run Job you build an image anyway, so bundle the guest rootfs into i
 and let postern bind it, with no runtime container engine. `examples/Dockerfile`
 is the recipe: a three-stage build that generates the stubs, builds a minimal
 guest rootfs (`python:3.12-slim` + grpcio + your data libs + the client stubs),
-and assembles the worker (bubblewrap + `postern[grpc]` + your servicer) with the
+and assembles the controller (bubblewrap + `postern[grpc]` + your servicer) with the
 guest rootfs copied to `/opt/guest-root`. `examples/worker.py` binds it with
 `SandboxProfile(rootfs='/opt/guest-root')`, so the guest sees only that curated
 image. Cloud Run gen2 provides the unprivileged user namespaces bubblewrap needs.
 
 Cloud Run stops a task with SIGTERM to the container's entrypoint, then SIGKILL
-10 s later. As the container's PID 1, a worker with no SIGTERM handler ignores
+10 s later. As the container's PID 1, a controller with no SIGTERM handler ignores
 the SIGTERM, so its guests get no chance to clean up before the SIGKILL.
 `examples/worker.py` installs one: it passes the stop on to the run with
 `terminate()`, so the guest's own cleanup runs, and exits 143.

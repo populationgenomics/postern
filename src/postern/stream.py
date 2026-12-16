@@ -48,7 +48,7 @@ and a discarded stderr, both host state the guest must not read (see
 
 What the socket itself tells the guest: nothing useful. It arrives at
 ``/run/postern/<name>.sock``, so the host-side path is not in the environment, and
-``SO_PEERCRED`` from inside reads ``(0, 65534, 65534)`` — the host process's pid is
+``SO_PEERCRED`` from inside reads ``(0, 65534, 65534)`` — the controller's pid is
 not mapped into the guest's pid namespace and its uid is not mapped into the
 guest's user namespace. The host *path* is still visible in
 ``/proc/self/mountinfo``, as every bwrap bind source is: an information leak rather
@@ -87,8 +87,8 @@ is portable:
    signal a group it can no longer prove is ours, and a background child survives
    holding the guest's socket.
 
-**Caveat 1 — another reaper in the host process voids the group signal.** If
-anything else in the embedding process reaps arbitrary children — a supervisor loop
+**Caveat 1 — another reaper in the controller voids the group signal.** If
+anything else in the controller reaps arbitrary children — a supervisor loop
 calling ``waitpid(-1)``, ``multiprocessing``, an asyncio child watcher, ``SIGCHLD``
 set to ``SIG_IGN`` — teardown silently skips the process-group kill. ``Popen``
 synthesises an exit status of 0 on ``ECHILD``, which is indistinguishable from a
@@ -188,7 +188,7 @@ _SO_PASSCRED = getattr(socket, 'SO_PASSCRED', None)
 _TIMEOUT_OPTS = (socket.SO_RCVTIMEO, socket.SO_SNDTIMEO)
 _TIMEVAL_MAX = 32
 # Everything a host-side subprocess gets of the host's environment: it chews on
-# guest bytes, so it must not inherit the worker's secrets (cf. _sandbox.bwrap_env).
+# guest bytes, so it must not inherit the controller's secrets (cf. _sandbox.bwrap_env).
 _MINIMAL_PATH = '/usr/local/bin:/usr/bin:/bin'
 
 
@@ -267,7 +267,7 @@ class Process:
             ``None`` is reserved for :meth:`from_popen`.
         cwd: Working directory; defaults to ``/``. See `splice_subprocess`.
         env: Environment; defaults to a fixed minimal ``PATH``. See
-            `splice_subprocess`, which documents why the worker's own environment
+            `splice_subprocess`, which documents why the controller's own environment
             is not inherited.
         stderr: Where fd 2 goes; discarded by default. ``PIPE`` and ``STDOUT``
             are both refused — see `splice_subprocess`.
@@ -287,7 +287,7 @@ class Process:
     # darwin it is ESRCH for a zombie regardless) while the *group* is still alive
     # holding a descriptor for the guest's socket. ``None`` when the command is not
     # its own group leader — an adopted `Popen` built without
-    # ``start_new_session=True``, whose group is the worker's own. Read-only: a
+    # ``start_new_session=True``, whose group is the controller's own. Read-only: a
     # writable pgid is a ``killpg`` at an arbitrary group.
     _pgid: int | None = dataclasses.field(default=None, init=False, repr=False)
     # Whether the adopted path was *asked for*. Not the same question as "``proc``
@@ -347,10 +347,10 @@ class Process:
           child's fd 2 with the connection) and refuses the verdict, but pass
           ``DEVNULL`` or a file.
         * ``env``. The declarative path passes a fixed minimal ``PATH``; ``Popen``
-          inherits the worker's entire environment, secrets included, into a process
+          inherits the controller's entire environment, secrets included, into a process
           whose stdin is attacker-controlled. Pass ``env=`` explicitly.
-        * ``cwd``. The declarative path uses ``/``; ``Popen`` inherits the worker's
-          working directory, so the capability depends on where the host process was
+        * ``cwd``. The declarative path uses ``/``; ``Popen`` inherits the controller's
+          working directory, so the capability depends on where the controller was
           started. Pass ``cwd=`` explicitly.
 
         ``env`` and ``cwd`` are not policed here — owning the hygiene is this
@@ -501,13 +501,13 @@ def splice_subprocess(
         argv: The command, as a list (never a string through a shell).
         env: Environment for the command. The default is a fixed minimal ``PATH``
             (``_MINIMAL_PATH``) — not the host's environment, and not even the
-            worker's ``PATH``, which routinely names the operator's home directory
+            controller's ``PATH``, which routinely names the operator's home directory
             and tool installs, and would both leak that to a process fed
             attacker-controlled input and let ambient host state decide which binary
             ``argv[0]`` resolves to. Pass an explicit dict to add what the command
             needs, e.g. ``{'PATH': ..., 'GIT_PROTOCOL': 'version=2'}``.
-        cwd: Working directory. Defaults to ``/`` rather than inheriting the worker's
-            cwd, so the capability does not depend on where the worker was started.
+        cwd: Working directory. Defaults to ``/`` rather than inheriting the controller's
+            cwd, so the capability does not depend on where the controller was started.
         stderr: Where the command's **fd 2** goes; discarded by default. It must not
             be merged into the stream: a command's diagnostics quote host state
             (``fatal: '/srv/secrets/repo.git' does not appear to be a git
@@ -763,7 +763,7 @@ class StreamHatch:
             except OSError as exc:
                 if self._closing or exc.errno in _FATAL_ACCEPT_ERRNOS:
                     return  # our own close(), or the socket is genuinely unusable
-                # Transient: EMFILE/ENFILE when the *embedding* worker momentarily
+                # Transient: EMFILE/ENFILE when the controller momentarily
                 # runs out of descriptors, ECONNABORTED when a dial dies during the
                 # handshake, EINTR. Riding these out rather than retiring the hatch.
                 # Host-side condition: the guest cannot reach it. The retry sleep
@@ -851,7 +851,7 @@ class StreamHatch:
         nothing else will: ``ThreadPoolExecutor`` workers are non-daemon and
         ``shutdown(wait=False)`` does not interrupt one, so a worker parked in
         ``proc.wait()`` on a command the guest is keeping alive would hold that
-        command *and* stop the host worker process from exiting at all.
+        command *and* stop the controller process from exiting at all.
         """
         with self._lock:
             if self._closed:
@@ -1036,7 +1036,7 @@ def _readable(sock_or_fd: socket.socket | int, timeout: float) -> bool:
 
     CPython's ``select()`` rejects any descriptor >= ``FD_SETSIZE`` (1024) with
     ``ValueError`` before it reaches the syscall, and the descriptor budget belongs
-    to the embedding worker. ``poll``/``kqueue`` have no such ceiling.
+    to the controller. ``poll``/``kqueue`` have no such ceiling.
     """
     with contextlib.suppress(OSError, ValueError), selectors.DefaultSelector() as sel:
         sel.register(sock_or_fd, selectors.EVENT_READ)
@@ -1154,8 +1154,8 @@ def _signal_group(proc: subprocess.Popen[bytes], pgid: int | None, sig: int) -> 
     """Signal ``pgid`` if there is one; otherwise just ``proc``.
 
     ``pgid`` is ``None`` for a `Popen` a handler built without
-    ``start_new_session=True``: that process shares the worker's own group, and
-    signalling that group would signal the worker.
+    ``start_new_session=True``: that process shares the controller's own group, and
+    signalling that group would signal the controller.
     """
     if pgid is not None:
         with contextlib.suppress(OSError, AttributeError):
@@ -1173,7 +1173,7 @@ def _exited(proc: subprocess.Popen[bytes]) -> bool:
     kill issued after a ``poll()`` can land on a recycled pid — plausibly another
     connection's command, since every verdict mints a session leader.
 
-    What this cannot answer: if another reaper in the host process has already
+    What this cannot answer: if another reaper in the controller has already
     collected the status, every tier reports "exited" indistinguishably from a clean
     exit. See "Teardown and its caveats" in the module docstring.
     """
@@ -1213,7 +1213,7 @@ def _reap(proc: subprocess.Popen[bytes], grace: float, pgid: int | None = None) 
     *socket* — strands the guest too, waiting for an end-of-stream that can never
     come. Two things bound that guarantee, both written up under "Teardown and its
     caveats" in the module docstring: it is skipped entirely if something else in the
-    host process reaps arbitrary children, and it does not reach a grandchild that has
+    controller reaps arbitrary children, and it does not reach a grandchild that has
     left the group with ``setsid()``.
 
     ``SIGKILL`` goes to the group whenever the leader is confirmed gone and still
@@ -1238,7 +1238,7 @@ def _reap(proc: subprocess.Popen[bytes], grace: float, pgid: int | None = None) 
     try:
         proc.wait()
     except Exception:  # noqa: BLE001 — teardown must not raise; the log is the report
-        # The pid stays unreaped, so it lingers as a zombie for the worker's life.
+        # The pid stays unreaped, so it lingers as a zombie for the controller's life.
         log.warning('failed to wait on pid %d after signalling it', proc.pid, exc_info=True)
     # stderr too: `splice_subprocess` refuses PIPE, but a handler may build its own
     # Popen, and an unclosed read end leaks until the Popen is collected.

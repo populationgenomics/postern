@@ -202,8 +202,8 @@ def test_close_tears_down_an_in_flight_splice(heartbeat: pathlib.Path) -> None:
     conn.close()
 
 
-def test_the_worker_process_can_still_exit(tmp_path: pathlib.Path) -> None:
-    """A splice blocked on a stranded pipe must not wedge the whole worker.
+def test_the_controller_process_can_still_exit(tmp_path: pathlib.Path) -> None:
+    """A splice blocked on a stranded pipe must not wedge the whole controller.
 
     ``ThreadPoolExecutor`` workers are non-daemon and ``shutdown(wait=False)`` does
     not interrupt one, so a worker this hatch cannot unblock stops the interpreter
@@ -225,7 +225,7 @@ def test_the_worker_process_can_still_exit(tmp_path: pathlib.Path) -> None:
     )
     proc = subprocess.Popen([sys.executable, '-c', script])
     try:
-        assert proc.wait(timeout=60) == 0, 'the worker did not exit cleanly'
+        assert proc.wait(timeout=60) == 0, 'the controller did not exit cleanly'
     except subprocess.TimeoutExpired:
         proc.kill()
-        pytest.fail('the host worker could not exit with a splice still in flight')
+        pytest.fail('the controller could not exit with a splice still in flight')

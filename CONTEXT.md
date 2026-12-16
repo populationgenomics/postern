@@ -15,6 +15,21 @@ gates the host opens.
   It is the thing the wall exists to contain. It sees only `/workspace`, a
   read-only base system, its hatches and its forwarded ports; nothing of the host.
 
+- **Controller** — the process that embeds postern: it builds each **Sandbox**
+  and launches the guest. Trusted, and the holder of what the guest must not
+  reach: its environment, its descriptors, its credentials. Usually a threaded
+  server, at any uid, root included. A **GrpcHatch**'s servicers run in it. The
+  *host* is the side of the wall it is on, the namespaces outside the sandbox,
+  which holds other processes too: a **PortForward**'s handler is one.
+
+- **Guest uid, host uid** — the two uids every guest process has. `guest_uid` is
+  the one inside the sandbox's user namespace, which the guest sees (`65534` by
+  default). `host_uid` is the one in the host's, which the kernel checks against
+  a host file's owner. bwrap maps the first onto its own real uid, so the host
+  uid is the uid bwrap runs as: the controller's own, unless a root controller
+  sets `SandboxProfile(host_uid=...)` and the **launcher** drops bwrap to it.
+  `host_gid` is the gid such a drop gives.
+
 - **Sandbox** — the sealed wall. One bubblewrap-launched process with the
   hardened profile: empty network namespace (no egress), surgical read-only
   filesystem, `--cap-drop ALL`, `--new-session` and a seccomp denylist. Runs a
@@ -35,7 +50,7 @@ gates the host opens.
 
 - **GrpcHatch** — the gRPC adapter of the Hatch seam. Serves host-provided
   servicers over the sandbox's Unix domain socket, gated by a method
-  **allowlist**. The servicer runs in the trusted host process; the guest calls
+  **allowlist**. The servicer runs in the controller; the guest calls
   it with a generated stub over `unix:$POSTERN_HATCH`. Requires the `grpc`
   extra.
 
@@ -104,7 +119,7 @@ gates the host opens.
   `pthread_atfork` handler runs. It closes the descriptors bwrap should not
   inherit, drops to `host_uid`/`host_gid` by number when asked, and execs bwrap.
   Always the one installed with postern, never configurable: it runs on the host
-  as the worker. It also starts the port opener, at bwrap's uid.
+  as the controller. It also starts the port opener, at bwrap's uid.
 
 - **Process** — a run in progress, from `Sandbox.start*` (`AsyncProcess` from
   `astart*`, for asyncio). Its output is one merged stream of

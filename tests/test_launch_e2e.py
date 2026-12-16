@@ -119,8 +119,8 @@ def test_a_foreign_reaper_is_named_rather_than_read_as_success(child_prelude):
         'except ChildProcessError as exc:\n'
         '    print(exc)\n'
     )
-    worker = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True, check=False)
-    assert 'was reaped by something else in this process' in worker.stdout, worker.stderr
+    controller = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True, check=False)
+    assert 'was reaped by something else in this process' in controller.stdout, controller.stderr
 
 
 @pytest.mark.parametrize(
@@ -181,7 +181,7 @@ def test_a_stray_inheritable_descriptor_does_not_reach_the_guest():
     assert 60 not in ast.literal_eval(result.stdout)
 
 
-def test_a_launch_from_a_worker_with_no_stdio_still_wires_the_guest(tmp_path, child_prelude):
+def test_a_launch_from_a_controller_with_no_stdio_still_wires_the_guest(tmp_path, child_prelude):
     # With 0-2 closed, the launch's own pipes and the seccomp file take those numbers,
     # the same ones the guest's stdio must land on.
     report = tmp_path / 'report'
@@ -225,9 +225,9 @@ def test_a_launch_runs_no_atfork_handler(child_prelude, reachable_init, host_uid
         '    os._exit(0)\n'
         'print(json.dumps([result.returncode, result.stderr, os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])]))\n'
     )
-    worker = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True, check=False)
-    assert worker.returncode == 0, worker.stderr
-    returncode, stderr, forked = json.loads(worker.stdout)
+    controller = subprocess.run([sys.executable, '-c', script], capture_output=True, text=True, check=False)
+    assert controller.returncode == 0, controller.stderr
+    returncode, stderr, forked = json.loads(controller.stdout)
     assert forked == -6  # the handler is armed: a real fork's child dies of SIGABRT
     assert returncode == 0, stderr
 
@@ -287,7 +287,7 @@ def test_a_bwrap_reaped_before_postern_holds_it_is_named_rather_than_an_isolatio
     real = _process.pidfd_open
 
     def reaped_first(pid: int) -> int:
-        if pid != os.getpid():  # the init-control check opens one on the worker itself
+        if pid != os.getpid():  # the init-control check opens one on the controller itself
             os.waitpid(pid, 0)  # the foreign reaper, between posix_spawn and pidfd_open
         return real(pid)
 

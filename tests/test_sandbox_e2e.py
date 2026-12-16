@@ -69,7 +69,7 @@ def test_guest_gets_its_own_cgroup_namespace():
     assert result.stdout.strip() != os.readlink('/proc/self/ns/cgroup')
 
 
-def test_cgroup_namespace_false_leaves_the_guest_in_the_workers():
+def test_cgroup_namespace_false_leaves_the_guest_in_the_controllers():
     # On a kernel that has cgroup namespaces, so this also shows the option is
     # not best-effort: bwrap would have unshared one here had it been asked to try.
     with Sandbox(SandboxProfile(cgroup_namespace=False)) as sandbox:
@@ -118,11 +118,11 @@ def test_network_is_denied():
 
 def test_bwrap_pid1_environ_holds_no_host_secrets(monkeypatch):
     # --clearenv scrubs the guest's environment, not bwrap's own process image, and
-    # bwrap runs at the guest uid, so a worker secret it inherited would be a
+    # bwrap runs at the guest uid, so a controller secret it inherited would be a
     # same-uid environ read away. Two controls cover it — bwrap_env scrubbing what
     # bwrap is exec'd with, and --as-pid-1 keeping bwrap out of the guest's PID
     # namespace so /proc/1 is the non-dumpable init. Either is "clean".
-    monkeypatch.setenv('WORKER_SESSION_TOKEN', 'worker-SECRET-should-not-leak')
+    monkeypatch.setenv('CONTROLLER_SESSION_TOKEN', 'controller-SECRET-should-not-leak')
     code = (
         'try:\n'
         '    data = open("/proc/1/environ", "rb").read()\n'

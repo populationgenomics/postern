@@ -9,7 +9,7 @@ grpcio + pandas + the generated greeter stubs:
 
 The guest dials the hatch, calls the allowlisted ``SayHello``, uses pandas, and
 confirms that a non-allowlisted method is denied and that there is no network.
-The servicer runs in this trusted host process.
+The servicer runs in this process, the controller.
 """
 
 from __future__ import annotations

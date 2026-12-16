@@ -138,7 +138,7 @@ def test_init_needs_no_interpreter_for_run_or_run_bash():
 
 
 def test_an_init_whose_hold_the_host_closes_unanswered_never_starts_the_command():
-    # What a worker that dies between starting a launch and letting its command run leaves behind.
+    # What a controller that dies between starting a launch and letting its command run leaves behind.
     hold, inits_end = socket.socketpair()
     with hold, inits_end:
         # The command is the init's own --version: it needs nothing else in the sandbox, and prints if it runs.

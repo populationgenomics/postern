@@ -1,17 +1,17 @@
 /*
  * postern-listen: open a guest's forwarded ports, from the host.
  *
- * The worker starts this through postern-launch (which closes stray descriptors
+ * The controller starts this through postern-launch (which closes stray descriptors
  * and makes any uid drop the launch makes), after bwrap has set the sandbox up
  * and while the guest's init still holds the command (its --hold). It opens
  * the guest's network namespace through /proc/--pid, joins it, opens one
  * listening TCP socket per --port, and sends them all back over --send with
  * SCM_RIGHTS, in --port order. Then it exits: the sockets stay in the guest's
- * namespace, held by whoever the worker hands them to, and nothing of postern
+ * namespace, held by whoever the controller hands them to, and nothing of postern
  * runs in the guest to serve them.
  *
- * The namespace is opened here rather than in the worker because /proc/<pid>/ns
- * is ptrace-gated: at bwrap's uid this process owns the guest, while a root worker
+ * The namespace is opened here rather than in the controller because /proc/<pid>/ns
+ * is ptrace-gated: at bwrap's uid this process owns the guest, while a root controller
  * whose bwrap drops to host_uid would need CAP_SYS_PTRACE, which containers drop.
  * --pidfd, a pidfd on the same process, vouches for the namespace: polled after
  * the open, not yet readable means the process has not exited, so the pid was
@@ -19,7 +19,7 @@
  * while it waits does: exit 3.
  *
  * Joining takes a single-threaded process (setns refuses CLONE_NEWUSER to a
- * threaded one), which is why this is a program and not a call in the worker. It
+ * threaded one), which is why this is a program and not a call in the controller. It
  * joins the user namespace that owns the network namespace, not the guest's own:
  * bwrap nests the guest's user namespace inside the one that owns the network
  * namespace, and only the owner's gives CAP_SYS_ADMIN over it. Running as the

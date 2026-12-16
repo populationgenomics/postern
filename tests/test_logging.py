@@ -245,7 +245,7 @@ def test_a_failed_wait_in_reap_is_logged(caplog, monkeypatch):
         stream_module._reap(proc, 0.1, None)
 
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING and r.name == 'postern.stream']
-    assert warnings, "an unreaped pid lingers as a zombie for the worker's life"
+    assert warnings, "an unreaped pid lingers as a zombie for the controller's life"
     proc.kill()
 
 
