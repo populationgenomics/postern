@@ -24,6 +24,9 @@ result = Sandbox(profile, hatch=hatch).run_python(guest_code)
 # method → PERMISSION_DENIED; there is no network.
 ```
 
+[`docs/walkthrough.md`](docs/walkthrough.md) explains how a launch works, step by step and with diagrams: what starts
+what, on which thread, and how a launch ends.
+
 ## Why
 
 Coarse sandbox permissions (`--allow-net`, `--allow-read`) are the wrong grain

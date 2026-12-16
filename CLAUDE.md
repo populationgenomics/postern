@@ -2,7 +2,7 @@
 
 postern runs untrusted code in an OS-isolated sandbox. `_sandbox.py`, `_seccomp.py` and `_workspace.py` are the
 security boundary: a weakening there is a vulnerability, not a bug. [`CONTEXT.md`](CONTEXT.md) is the domain glossary —
-use its names.
+use its names. [`docs/walkthrough.md`](docs/walkthrough.md) explains how a launch works, end to end.
 
 ## Working norms
 
@@ -38,7 +38,7 @@ mechanism and rationale once — no rhetorical emphasis, no persuasion, no recap
 every future read.
 
 Reference nothing that does not exist, and don't leave two statements contradicting each other. When code changes, the
-comments, docstrings, `README.md` and `CONTEXT.md` describing it are part of that change.
+comments, docstrings, `README.md`, `CONTEXT.md` and `docs/walkthrough.md` describing it are part of that change.
 
 ## Committing
 
