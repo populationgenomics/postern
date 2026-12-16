@@ -28,7 +28,7 @@ token the caller gave that launch:
 
     hatch.add_servicer_factory(
         greeter_pb2_grpc.add_GreeterServicer_to_server,
-        lambda launch_token: MyGreeter(session=sessions[launch_token]),
+        lambda launch_token: MyGreeter(session=sessions.get(launch_token)),  # b'' from verify()
     )
     sandbox.run_python(guest_code, launch_token=b'session-4')
 """
@@ -140,7 +140,7 @@ class GrpcHatch:
                 methods; ``b''`` if it gave none) to make that launch's servicer.
                 It runs before the guest's command starts, and an exception from
                 it fails the launch unchanged. `postern.Sandbox.verify` launches
-                too, with an empty token.
+                too, with an empty token, which the factory must accept.
         """
         self._registrations.append(lambda launch_token, server: register(factory(launch_token), server))
 

@@ -299,7 +299,7 @@ hatch.add_servicer(greeter_pb2_grpc.add_GreeterServicer_to_server, MyGreeter())
 # Or a servicer per launch, made from the token the caller gave the launch:
 hatch.add_servicer_factory(
     greeter_pb2_grpc.add_GreeterServicer_to_server,
-    lambda launch_token: MyGreeter(session=sessions[launch_token]),
+    lambda launch_token: MyGreeter(session=sessions.get(launch_token)),  # b'' from verify()
 )
 Sandbox(profile, hatch=hatch).run_python(guest_code, launch_token=b'session-4')
 ```
