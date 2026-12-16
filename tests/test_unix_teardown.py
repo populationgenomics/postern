@@ -276,6 +276,43 @@ def test_starting_a_command_runs_no_fork_handler_in_the_controller() -> None:
     assert out.stdout.split() == ['0', '1'], 'the command was started with a fork, or the handler never fires'
 
 
+def test_ending_a_launch_hangs_up_on_its_handler_though_a_forked_child_holds_the_descriptors() -> None:
+    """A fork copies every descriptor, and a socket closed in the controller stays open while the child lives."""
+    src = str(pathlib.Path(__file__).resolve().parent.parent / 'src')
+    script = (
+        f'import sys; sys.path.insert(0, {src!r})\n'
+        'import os, socket, tempfile, time\n'
+        'from postern.handlers import handing, on_thread\n'
+        'with tempfile.TemporaryDirectory(prefix="postern-") as directory:\n'
+        '    listener = socket.socket(socket.AF_UNIX)\n'
+        '    listener.bind(os.path.join(directory, "x.sock"))\n'
+        '    listener.listen()\n'
+        '    launch = handing(on_thread(lambda connection, token: None), listener, name="x")\n'
+        '    launch.__enter__()\n'
+        '    waiting, done = os.pipe()\n'
+        '    child = os.fork()\n'
+        '    if child == 0:\n'
+        '        os.close(done)\n'
+        '        os.read(waiting, 1)  # holds what it inherited until the controller has ended the launch\n'
+        '        os._exit(0)\n'
+        '    os.close(waiting)\n'
+        '    began = time.monotonic()\n'
+        '    launch.__exit__(None, None, None)\n'
+        '    print(time.monotonic() - began < 2.0)\n'
+        '    os.close(done)\n'
+        '    os.waitpid(child, 0)\n'
+    )
+    out = subprocess.run(
+        [sys.executable, '-W', 'ignore::DeprecationWarning', '-c', script],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == 'True', f'ending the launch waited out its threads: {out.stderr}'
+
+
 def test_a_launch_nobody_ended_does_not_keep_the_controller_from_exiting() -> None:
     """The threads accepting and serving a launch's connections are daemons: only ending the launch waits for them."""
     src = str(pathlib.Path(__file__).resolve().parent.parent / 'src')

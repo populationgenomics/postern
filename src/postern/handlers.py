@@ -536,6 +536,18 @@ def _more_queued(control: socket.socket) -> bool:
     return bool(control.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT))
 
 
+def _hang_up(connection: socket.socket) -> None:
+    """Close ``connection`` so that its peer reads the hang-up at once.
+
+    ``close()`` alone drops this process's descriptor, and the peer reads nothing
+    while another holds one for the same socket, as a child forked during the
+    launch does. ``shutdown()`` acts on the socket itself.
+    """
+    with contextlib.suppress(OSError):
+        connection.shutdown(socket.SHUT_RDWR)
+    connection.close()
+
+
 def _described(handoff: Handoff) -> str:
     """The hatch ``handoff`` is for, as a log line or an error names it."""
     if handoff.name is not None:
@@ -590,7 +602,7 @@ def handing(
         log.info('%s serving', _described(handoff))
         yield
     finally:
-        ours.close()  # the control connection hangs up, which says the launch has ended
+        _hang_up(ours)  # the control connection hangs up, which says the launch has ended
         try:
             handoff._endings.close()  # noqa: SLF001 — this module's own
         finally:
@@ -624,7 +636,7 @@ def to_service(path: str | os.PathLike[str], *, timeout: float = _SERVICE_TIMEOU
 
     def handler(handoff: Handoff) -> None:
         control = _send(service, handoff, timeout)
-        handoff._endings.callback(control.close)  # noqa: SLF001 — this module's own
+        handoff._endings.callback(_hang_up, control)  # noqa: SLF001 — this module's own
         handoff.close()  # the service holds the listener now
 
     return handler

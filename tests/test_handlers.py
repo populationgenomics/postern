@@ -8,6 +8,7 @@ import contextlib
 import pathlib
 import socket
 import stat
+import subprocess
 import sys
 import threading
 import time
@@ -71,6 +72,43 @@ def test_a_handoff_delivers_the_listener_and_ends_at_the_launch_end(tmp_path: pa
                     assert accepted.recv(1) == b'x'
         with handoff:
             assert handoff.accept() is None
+
+
+def test_a_service_sees_the_launch_end_though_a_forked_child_of_the_controller_holds_its_control_connection(
+    tmp_path: pathlib.Path,
+):
+    src = str(pathlib.Path(__file__).resolve().parent.parent / 'src')
+    script = (
+        f'import sys; sys.path.insert(0, {src!r})\n'
+        'import os, select, socket\n'
+        'from postern.handlers import Receiver, handing, to_service\n'
+        f'with Receiver({str(tmp_path / "h.sock")!r}) as receiver:\n'
+        '    listener = socket.create_server(("127.0.0.1", 0))\n'
+        '    launch = handing(to_service(receiver.path, timeout=5), listener, guest_port=8080)\n'
+        '    launch.__enter__()\n'
+        '    with receiver.receive() as handoff:\n'
+        '        waiting, done = os.pipe()\n'
+        '        child = os.fork()\n'
+        '        if child == 0:\n'
+        '            os.close(done)\n'
+        '            os.read(waiting, 1)  # holds what it inherited until the service has looked\n'
+        '            os._exit(0)\n'
+        '        os.close(waiting)\n'
+        '        launch.__exit__(None, None, None)\n'
+        '        ended = select.select([handoff.control], [], [], 2.0)[0]\n'
+        '        print(bool(ended) and handoff.accept() is None)\n'
+        '        os.close(done)\n'
+        '        os.waitpid(child, 0)\n'
+    )
+    out = subprocess.run(
+        [sys.executable, '-W', 'ignore::DeprecationWarning', '-c', script],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == 'True', 'the service was not told the launch had ended'
 
 
 def test_a_handoff_for_a_unix_socket_hatch_carries_its_name_and_a_unix_listener(tmp_path: pathlib.Path):
